@@ -295,7 +295,7 @@ class TasksPage(QWidget):
             ops_layout.addWidget(run_btn)
             ops_layout.addWidget(del_btn)
             self.table.setCellWidget(row, 6, ops)
-            self.table.setRowHeight(row, 38)
+            self.table.setRowHeight(row, 44)
 
     def _on_quick_join(self) -> None:
         code = "".join(c for c in self.quick_code.text() if c.isdigit())

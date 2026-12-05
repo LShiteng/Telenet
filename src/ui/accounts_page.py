@@ -143,20 +143,28 @@ class AccountsPage(QWidget):
         s_layout.setContentsMargins(16, 14, 16, 14)
 
         left = QVBoxLayout()
+        hdr_row = QHBoxLayout()
         lbl = QLabel("本机腾讯会议客户端实时登录状态")
         lbl.setObjectName("SectionTitle")
+        self.persist_pill = QLabel()
+        self.persist_pill.setObjectName("SessionPill")
+        hdr_row.addWidget(lbl)
+        hdr_row.addWidget(self.persist_pill)
+        hdr_row.addStretch()
+
         self.client_status_label = QLabel("正在检测...")
         self.client_status_label.setObjectName("MutedLabel")
-        left.addWidget(lbl)
+        left.addLayout(hdr_row)
         left.addWidget(self.client_status_label)
         s_layout.addLayout(left, 1)
 
-        self.qr_btn = QPushButton("📱 弹出扫码登录页面")
+        self.qr_btn = QPushButton("弹出扫码登录页面")
         self.qr_btn.setObjectName("PrimaryButton")
         self.qr_btn.clicked.connect(self._open_qr_dialog)
         s_layout.addWidget(self.qr_btn)
 
-        self.verify_btn = QPushButton("检测当前登录态")
+        self.verify_btn = QPushButton("刷新登录态")
+        self.verify_btn.setObjectName("GhostButton")
         self.verify_btn.clicked.connect(lambda: self._trigger_verify(None))
         s_layout.addWidget(self.verify_btn)
         root.addWidget(status_card)
@@ -202,6 +210,19 @@ class AccountsPage(QWidget):
         self.client_status_label.setText(f"状态：{snap.detail}")
 
     def refresh(self) -> None:
+        if self.orchestrator.settings.session_persisted:
+            ts = self.orchestrator.settings.last_login_verified_at
+            self.persist_pill.setText(f"● 已持久化登录{f' ({ts})' if ts else ''}")
+            self.persist_pill.setStyleSheet(
+                "padding: 4px 10px; border-radius: 10px; font-size: 11px; font-weight: 600; "
+                "background-color: rgba(34, 197, 94, 0.14); border: 1px solid rgba(74, 222, 128, 0.35); color: #86efac;"
+            )
+        else:
+            self.persist_pill.setText("○ 尚未持久化登录")
+            self.persist_pill.setStyleSheet(
+                "padding: 4px 10px; border-radius: 10px; font-size: 11px; font-weight: 600; "
+                "background-color: rgba(251, 191, 36, 0.14); border: 1px solid rgba(251, 191, 36, 0.35); color: #fde68a;"
+            )
         accounts = self.db.list_accounts()
         self.table.setRowCount(len(accounts))
         for row, acc in enumerate(accounts):
@@ -235,7 +256,7 @@ class AccountsPage(QWidget):
             ops_layout.addWidget(edit_btn)
             ops_layout.addWidget(del_btn)
             self.table.setCellWidget(row, 5, ops)
-            self.table.setRowHeight(row, 38)
+            self.table.setRowHeight(row, 44)
 
     def _open_qr_dialog(self) -> None:
         from src.ui.qr_login_dialog import QRLoginDialog

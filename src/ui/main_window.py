@@ -1,4 +1,4 @@
-"""Main desktop window combining sidebar navigation, live status bar, and pages."""
+"""Next-gen cyber-tech MainWindow with animated radar orb, live wave bar, and fade transitions."""
 
 from __future__ import annotations
 
@@ -8,14 +8,12 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QPlainTextEdit,
     QPushButton,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -24,6 +22,13 @@ from src.core.bootstrap import inspect_bootstrap_status
 from src.core.orchestrator import RecorderState, RecordingOrchestrator
 from src.storage.database import Database
 from src.ui.accounts_page import AccountsPage
+from src.ui.effects import (
+    AnimatedStackedWidget,
+    AnimatedSwitch,
+    LiveWaveBar,
+    PulsingDot,
+    TechOrbWidget,
+)
 from src.ui.preview_page import PreviewPage
 from src.ui.qr_login_dialog import QRLoginDialog
 from src.ui.recordings_page import RecordingsPage
@@ -40,49 +45,68 @@ class MainWindow(QMainWindow):
         self.db = db
         self.orchestrator = orchestrator
         self._force_quit = False
+        self._qr_dialog: QRLoginDialog | None = None
 
-        self.setWindowTitle("腾讯会议自动录屏助手 (WeMeetAutoRecorder)")
+        self.setWindowTitle("WeMeet AutoRecorder // 智能腾讯会议录屏终端")
         self.setWindowIcon(build_app_icon(recording=False))
-        self.resize(1160, 740)
-        self.setMinimumSize(960, 620)
+        self.resize(1200, 760)
+        self.setMinimumSize(980, 640)
 
         self._build_ui()
         self._build_tray()
         self._connect_signals()
-        self._qr_dialog: QRLoginDialog | None = None
-        QTimer.singleShot(1200, self._check_initial_login)
+        self._refresh_session_badge()
+        QTimer.singleShot(1100, self._check_initial_login)
 
     def _build_ui(self) -> None:
         central = QWidget()
+        central.setObjectName("CentralCanvas")
         self.setCentralWidget(central)
         main_h = QHBoxLayout(central)
         main_h.setContentsMargins(0, 0, 0, 0)
         main_h.setSpacing(0)
 
-        # Sidebar
+        # ---------------- Sidebar ----------------
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(200)
+        sidebar.setFixedWidth(228)
         sb_layout = QVBoxLayout(sidebar)
-        sb_layout.setContentsMargins(12, 18, 12, 14)
-        sb_layout.setSpacing(6)
+        sb_layout.setContentsMargins(14, 18, 14, 14)
+        sb_layout.setSpacing(8)
 
-        brand = QLabel("WeMeet 录屏助手")
-        brand.setStyleSheet("font-size: 16px; font-weight: 700; color: #f8fafc; padding: 6px;")
-        sb_layout.addWidget(brand)
+        # Animated Tech Brand Lockup
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        self.orb = TechOrbWidget()
+        brand_row.addWidget(self.orb)
 
-        sub = QLabel("OBS 硬编码 · 双模式自动录制")
-        sub.setObjectName("MutedLabel")
-        sub.setStyleSheet("padding: 0 6px 12px 6px; color: #94a3b8; font-size: 11px;")
-        sb_layout.addWidget(sub)
+        brand_text_col = QVBoxLayout()
+        brand_text_col.setSpacing(1)
+        brand = QLabel("WEMEET REC")
+        brand.setStyleSheet(
+            "font-size: 16px; font-weight: 800; color: #f8fafc; letter-spacing: 1px;"
+        )
+        sub = QLabel("AUTO CAPTURE · v0.3")
+        sub.setStyleSheet(
+            "font-size: 10px; font-weight: 700; color: #22d3ee; letter-spacing: 1.2px;"
+        )
+        brand_text_col.addWidget(brand)
+        brand_text_col.addWidget(sub)
+        brand_row.addLayout(brand_text_col, 1)
+        sb_layout.addLayout(brand_row)
+
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet("background-color: rgba(56, 189, 248, 0.16); margin: 6px 0;")
+        sb_layout.addWidget(divider)
 
         self.nav_buttons: list[QPushButton] = []
         nav_items = [
-            ("📅  会议任务与入会", 0),
-            ("📺  投屏画面预览", 1),
-            ("👤  腾讯会议账号", 2),
-            ("🎬  本地录屏库", 3),
-            ("⚙️  设置与环境体检", 4),
+            ("◈   会议任务与入会", 0),
+            ("◉   投屏画面实时预览", 1),
+            ("◎   账号与持久化登录", 2),
+            ("▤   本地录屏媒体库", 3),
+            ("⚙   引擎设置与体检", 4),
         ]
         for label, idx in nav_items:
             btn = QPushButton(label)
@@ -94,14 +118,46 @@ class MainWindow(QMainWindow):
 
         sb_layout.addStretch()
 
-        self.log_toggle_btn = QPushButton("展开运行日志")
+        # Sidebar Live Telemetry Card
+        tele_card = QFrame()
+        tele_card.setObjectName("TelemetryCard")
+        t_layout = QVBoxLayout(tele_card)
+        t_layout.setContentsMargins(12, 10, 12, 10)
+        t_layout.setSpacing(6)
+
+        t_hdr = QLabel("SYSTEM TELEMETRY")
+        t_hdr.setStyleSheet(
+            "font-size: 10px; font-weight: 700; color: #7dd3fc; letter-spacing: 1.2px;"
+        )
+        t_layout.addWidget(t_hdr)
+
+        sess_row = QHBoxLayout()
+        sess_row.setSpacing(6)
+        self.session_dot = PulsingDot("#fbbf24")
+        self.session_text = QLabel("登录态检测中...")
+        self.session_text.setStyleSheet("font-size: 12px; color: #e2e8f0; font-weight: 600;")
+        sess_row.addWidget(self.session_dot)
+        sess_row.addWidget(self.session_text, 1)
+        t_layout.addLayout(sess_row)
+
+        boot_info = inspect_bootstrap_status(self.orchestrator.settings)
+        gpu_lbl = QLabel(f"编码：{boot_info.gpu.label}")
+        gpu_lbl.setObjectName("MutedLabel")
+        gpu_lbl.setWordWrap(True)
+        t_layout.addWidget(gpu_lbl)
+
+        sb_layout.addWidget(tele_card)
+
+        self.log_toggle_btn = QPushButton("▸ 展开终端日志")
+        self.log_toggle_btn.setObjectName("GhostButton")
         self.log_toggle_btn.clicked.connect(self._toggle_logs)
         sb_layout.addWidget(self.log_toggle_btn)
 
         main_h.addWidget(sidebar)
 
-        # Right pane: Top bar + Stacked pages + Collapsible log drawer
+        # ---------------- Right Content Pane ----------------
         right_pane = QWidget()
+        right_pane.setObjectName("RightPane")
         right_v = QVBoxLayout(right_pane)
         right_v.setContentsMargins(0, 0, 0, 0)
         right_v.setSpacing(0)
@@ -109,40 +165,51 @@ class MainWindow(QMainWindow):
         # Top Status Bar
         top_bar = QFrame()
         top_bar.setObjectName("TopBar")
-        top_bar.setFixedHeight(54)
+        top_bar.setFixedHeight(60)
         tb_layout = QHBoxLayout(top_bar)
-        tb_layout.setContentsMargins(18, 8, 18, 8)
+        tb_layout.setContentsMargins(20, 8, 20, 8)
         tb_layout.setSpacing(12)
 
-        self.state_badge = QLabel("空闲")
+        self.state_dot = PulsingDot("#22d3ee")
+        tb_layout.addWidget(self.state_dot)
+
+        self.state_badge = QLabel("待机就绪")
         self.state_badge.setObjectName("StatusBadge")
         tb_layout.addWidget(self.state_badge)
 
-        self.wemeet_pill = QLabel("腾讯会议：检测中...")
+        self.wemeet_pill = QLabel("腾讯会议：探测中...")
         self.wemeet_pill.setObjectName("MutedLabel")
         tb_layout.addWidget(self.wemeet_pill)
 
         tb_layout.addStretch()
 
-        self.watch_toggle = QCheckBox("手动入会自动录屏")
-        self.watch_toggle.setChecked(self.orchestrator.settings.auto_watch_enabled)
-        self.watch_toggle.toggled.connect(self._on_watch_toggled)
+        self.watch_toggle = AnimatedSwitch(
+            "自动监听入会", checked=self.orchestrator.settings.auto_watch_enabled
+        )
+        self.watch_toggle.toggled_changed.connect(self._on_watch_toggled)
         tb_layout.addWidget(self.watch_toggle)
 
+        self.wave_bar = LiveWaveBar()
+        self.wave_bar.set_active(False)
+        tb_layout.addWidget(self.wave_bar)
+
         self.timer_label = QLabel("")
-        self.timer_label.setStyleSheet("color: #f87171; font-weight: 700; font-size: 14px;")
+        self.timer_label.setStyleSheet(
+            "color: #fb7185; font-weight: 800; font-size: 14px; letter-spacing: 0.8px;"
+        )
         tb_layout.addWidget(self.timer_label)
 
-        self.qr_login_btn = QPushButton("📱 扫码登录")
+        self.qr_login_btn = QPushButton("扫码登录")
+        self.qr_login_btn.setObjectName("GhostButton")
         self.qr_login_btn.clicked.connect(lambda: self.show_qr_login_dialog())
         tb_layout.addWidget(self.qr_login_btn)
 
-        self.manual_rec_btn = QPushButton("立即录屏当前会议")
+        self.manual_rec_btn = QPushButton("● 立即录屏")
         self.manual_rec_btn.setObjectName("PrimaryButton")
         self.manual_rec_btn.clicked.connect(self.orchestrator.start_manual_recording_now)
         tb_layout.addWidget(self.manual_rec_btn)
 
-        self.stop_btn = QPushButton("停止录屏")
+        self.stop_btn = QPushButton("■ 停止录屏")
         self.stop_btn.setObjectName("DangerButton")
         self.stop_btn.setVisible(False)
         self.stop_btn.clicked.connect(
@@ -153,35 +220,35 @@ class MainWindow(QMainWindow):
         right_v.addWidget(top_bar)
 
         # Out-of-the-box missing runtime banner (auto-hidden when environment is ready)
-        boot_status = inspect_bootstrap_status(self.orchestrator.settings)
-        if not boot_status.all_ready:
+        if not boot_info.all_ready:
             banner = QFrame()
             banner.setStyleSheet(
-                "background-color: #451a03; border-bottom: 1px solid #d97706;"
+                "background-color: rgba(120, 53, 15, 0.45); "
+                "border-bottom: 1px solid rgba(251, 191, 36, 0.45);"
             )
             b_layout = QHBoxLayout(banner)
-            b_layout.setContentsMargins(16, 6, 16, 6)
+            b_layout.setContentsMargins(20, 7, 20, 7)
             missing = []
-            if not boot_status.obs_ready:
+            if not boot_info.obs_ready:
                 missing.append("OBS Studio")
-            if not boot_status.ffmpeg_ready:
+            if not boot_info.ffmpeg_ready:
                 missing.append("FFmpeg")
-            if not boot_status.wemeet_ready:
+            if not boot_info.wemeet_ready:
                 missing.append("腾讯会议")
             msg = QLabel(
-                f"⚠️ 开箱检测发现本机缺少：{'、'.join(missing)}。点击右侧按钮可一键自动部署绿色免安装运行环境。"
+                f"⚡ 开箱检测发现本机缺少：{'、'.join(missing)}。点击右侧按钮可一键自动部署绿色便携运行环境。"
             )
-            msg.setStyleSheet("color: #fde68a; background: transparent;")
-            go_btn = QPushButton("前往一键开箱补齐")
+            msg.setStyleSheet("color: #fde68a;")
+            go_btn = QPushButton("一键开箱补齐")
             go_btn.setObjectName("PrimaryButton")
             go_btn.clicked.connect(lambda: self._switch_page(4))
             b_layout.addWidget(msg, 1)
             b_layout.addWidget(go_btn)
             right_v.addWidget(banner)
 
-        # Pages
-        self.stack = QStackedWidget()
-        self.stack.setContentsMargins(18, 16, 18, 14)
+        # Animated Page Stack
+        self.stack = AnimatedStackedWidget()
+        self.stack.setContentsMargins(20, 16, 20, 14)
 
         self.tasks_page = TasksPage(self.db, self.orchestrator)
         self.preview_page = PreviewPage(self.orchestrator)
@@ -196,16 +263,21 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.settings_page)
         right_v.addWidget(self.stack, 1)
 
-        # Collapsible Live Log Drawer
+        # Collapsible Live Terminal Log Drawer
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumBlockCount(400)
         self.log_box.setFixedHeight(140)
         self.log_box.setVisible(False)
+        self.log_box.setStyleSheet(
+            "background-color: #030712; color: #7dd3fc; "
+            "border-top: 1px solid rgba(34, 211, 238, 0.25); "
+            "border-radius: 0px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px;"
+        )
         right_v.addWidget(self.log_box)
 
         main_h.addWidget(right_pane, 1)
-        self._switch_page(0)
+        self._switch_page(0, animated=False)
 
     def _build_tray(self) -> None:
         self.tray = SystemTrayController(
@@ -234,8 +306,19 @@ class MainWindow(QMainWindow):
         self.orchestrator.notification.connect(self.tray.notify)
         self.orchestrator.log_message.connect(self.log_box.appendPlainText)
 
-    def _switch_page(self, idx: int) -> None:
-        self.stack.setCurrentIndex(idx)
+    def _refresh_session_badge(self) -> None:
+        if self.orchestrator.settings.session_persisted:
+            self.session_dot.set_color("#4ade80")
+            self.session_text.setText("登录态已持久化 · 免扫码")
+        else:
+            self.session_dot.set_color("#fbbf24")
+            self.session_text.setText("待扫码完成首次登录")
+
+    def _switch_page(self, idx: int, animated: bool = True) -> None:
+        if animated:
+            self.stack.set_current_index_animated(idx)
+        else:
+            self.stack.setCurrentIndex(idx)
         for i, btn in enumerate(self.nav_buttons):
             btn.setProperty("active", "true" if i == idx else "false")
             btn.style().unpolish(btn)
@@ -249,12 +332,33 @@ class MainWindow(QMainWindow):
             self.settings_page.refresh_diagnostics()
 
     def _check_initial_login(self) -> None:
-        """On startup, if Tencent Meeting is not running or logged out, directly pop up QR login."""
+        """Persist login once; only pop up QR login when not yet persisted or truly logged out."""
         try:
             snap = self.orchestrator.detector.inspect()
-            if snap.state in (WeMeetClientState.NOT_RUNNING, WeMeetClientState.LOGGED_OUT):
+            if snap.state in (
+                WeMeetClientState.LOGGED_IN_IDLE,
+                WeMeetClientState.IN_MEETING,
+                WeMeetClientState.WAITING_ROOM,
+            ):
+                if not self.orchestrator.settings.session_persisted:
+                    self.orchestrator.mark_session_persisted()
+                self._refresh_session_badge()
+                return
+
+            if snap.state == WeMeetClientState.LOGGED_OUT:
+                self.orchestrator.clear_persisted_session()
+                self._refresh_session_badge()
                 self.show_qr_login_dialog(
-                    "检测到本机腾讯会议尚未登录，已为你自动拉起扫码登录页面，请扫码完成后即可使用自动录屏。"
+                    "检测到腾讯会议尚未登录，已为你拉起扫码登录页面。扫码完成一次后将永久持久化会话，下次启动免扫码。"
+                )
+                return
+
+            # NOT_RUNNING: if user already logged in before, silently warm up WeMeet to reuse its persisted token
+            if self.orchestrator.settings.session_persisted:
+                self.orchestrator.ensure_background_client_session_async()
+            else:
+                self.show_qr_login_dialog(
+                    "首次使用请完成一次腾讯会议扫码登录，登录成功后将自动持久化保存，后续启动自动复用。"
                 )
         except Exception:
             pass
@@ -271,6 +375,7 @@ class MainWindow(QMainWindow):
             auto_launch_client=True,
             parent=self,
         )
+        self._qr_dialog.finished.connect(lambda _code: self._refresh_session_badge())
         self._qr_dialog.show()
         self._qr_dialog.raise_()
         self._qr_dialog.activateWindow()
@@ -278,7 +383,7 @@ class MainWindow(QMainWindow):
     def _toggle_logs(self) -> None:
         visible = not self.log_box.isVisible()
         self.log_box.setVisible(visible)
-        self.log_toggle_btn.setText("收起运行日志" if visible else "展开运行日志")
+        self.log_toggle_btn.setText("▾ 收起终端日志" if visible else "▸ 展开终端日志")
 
     def _on_watch_toggled(self, enabled: bool) -> None:
         if self.watch_toggle.isChecked() != enabled:
@@ -290,21 +395,28 @@ class MainWindow(QMainWindow):
         self.settings_page.auto_watch_cb.setChecked(enabled)
 
     def _on_accounts_updated(self) -> None:
+        self._refresh_session_badge()
         self.accounts_page.refresh()
         self.tasks_page.refresh()
 
     def _on_state_changed(self, state_val: str, message: str) -> None:
         is_rec = state_val == RecorderState.RECORDING.value
         self.state_badge.setText(message)
+        self.orb.set_recording(is_rec)
+        self.wave_bar.set_active(is_rec)
         if is_rec:
+            self.state_dot.set_color("#fb7185")
             self.state_badge.setStyleSheet(
-                "padding: 4px 10px; border-radius: 12px; font-weight: 700; "
-                "background-color: #7f1d1d; color: #fecaca;"
+                "padding: 5px 12px; border-radius: 14px; font-weight: 700; "
+                "background-color: rgba(225, 29, 72, 0.22); "
+                "border: 1px solid rgba(251, 113, 133, 0.55); color: #fecdd3;"
             )
         else:
+            self.state_dot.set_color("#22d3ee")
             self.state_badge.setStyleSheet(
-                "padding: 4px 10px; border-radius: 12px; font-weight: 600; "
-                "background-color: #1e3a5f; color: #93c5fd;"
+                "padding: 5px 12px; border-radius: 14px; font-weight: 600; "
+                "background-color: rgba(14, 165, 233, 0.14); "
+                "border: 1px solid rgba(56, 189, 248, 0.35); color: #7dd3fc;"
             )
             self.timer_label.setText("")
 
@@ -316,11 +428,22 @@ class MainWindow(QMainWindow):
     def _on_wemeet_status(self, snap: WeMeetSnapshot) -> None:
         self.wemeet_pill.setText(f"腾讯会议：{snap.detail}")
         self.accounts_page.update_client_snapshot(snap)
+        if snap.state in (
+            WeMeetClientState.LOGGED_IN_IDLE,
+            WeMeetClientState.IN_MEETING,
+            WeMeetClientState.WAITING_ROOM,
+        ):
+            if not self.orchestrator.settings.session_persisted:
+                self.orchestrator.mark_session_persisted()
+            self._refresh_session_badge()
+        elif snap.state == WeMeetClientState.LOGGED_OUT:
+            self.session_dot.set_color("#fbbf24")
+            self.session_text.setText("客户端未登录 · 请扫码")
 
     def _on_recording_tick(self, elapsed_sec: int, title: str, _source: str) -> None:
         h, rem = divmod(elapsed_sec, 3600)
         m, s = divmod(rem, 60)
-        self.timer_label.setText(f"● REC {h:02d}:{m:02d}:{s:02d}")
+        self.timer_label.setText(f"REC {h:02d}:{m:02d}:{s:02d}")
         self.tray.set_recording_state(True, f"{title} ({h:02d}:{m:02d}:{s:02d})")
 
     def _show_from_tray(self) -> None:

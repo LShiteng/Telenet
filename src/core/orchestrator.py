@@ -259,6 +259,55 @@ class RecordingOrchestrator(QObject):
         ).start()
         return task
 
+    def mark_session_persisted(self, account_id: int | None = None) -> None:
+        """Persist verified login state so future launches silently reuse the client session."""
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.settings.session_persisted = True
+        self.settings.last_login_verified_at = now_str
+        self.settings_manager.save(self.settings)
+
+        acc = (
+            self.db.get_account(account_id)
+            if account_id is not None
+            else self.db.get_default_account()
+        )
+        if acc is None:
+            acc = self.db.upsert_account(
+                alias="本机已登录账号",
+                identifier="客户端持久化会话",
+                login_mode="client_session",
+                is_default=True,
+            )
+        if acc.id is not None:
+            self.db.mark_account_verified(acc.id)
+        self.accounts_updated.emit()
+
+    def clear_persisted_session(self) -> None:
+        self.settings.session_persisted = False
+        self.settings_manager.save(self.settings)
+
+    def ensure_background_client_session_async(self) -> None:
+        """Silently launch Tencent Meeting in background if user already persisted login before."""
+        if not self.settings.session_persisted:
+            return
+
+        def _worker() -> None:
+            try:
+                snap = self.detector.inspect()
+                if snap.state == WeMeetClientState.NOT_RUNNING:
+                    self._log("检测到已保存持久化登录态，正在后台静默拉起腾讯会议复用会话...")
+                    snap = self.wemeet.launch_client(timeout_seconds=15.0)
+                    self.wemeet_status_updated.emit(snap)
+                if snap.state == WeMeetClientState.LOGGED_OUT:
+                    self.clear_persisted_session()
+                    self.login_required.emit(
+                        "检测到腾讯会议本地登录会话已过期，请重新扫码登录一次以恢复持久化。"
+                    )
+            except Exception as exc:
+                logger.debug("Background session warm-up skipped: %s", exc)
+
+        threading.Thread(target=_worker, name="SessionWarmupWorker", daemon=True).start()
+
     # ---------------- Account Verification ----------------
 
     def verify_account_login_async(self, account_id: int | None = None) -> None:
@@ -293,12 +342,10 @@ class RecordingOrchestrator(QObject):
                 WeMeetClientState.IN_MEETING,
                 WeMeetClientState.WAITING_ROOM,
             ):
-                if account and account.id is not None:
-                    self.db.mark_account_verified(account.id)
-                    self.accounts_updated.emit()
-                msg = f"腾讯会议登录态已就绪：{snap.detail}"
+                self.mark_session_persisted(account.id if account else None)
+                msg = f"腾讯会议登录态已持久化就绪：{snap.detail}"
                 self._log(msg)
-                self.notification.emit("账号登录已就绪", msg)
+                self.notification.emit("账号登录已持久化", msg)
                 self.account_verify_finished.emit(True, msg)
             else:
                 msg = f"登录态尚未就绪：{snap.detail}"
@@ -394,9 +441,7 @@ class RecordingOrchestrator(QObject):
             ):
                 raise RuntimeError(f"腾讯会议未完成登录，无法自动入会: {snap.detail}")
 
-            if account and account.id is not None:
-                self.db.mark_account_verified(account.id)
-                self.accounts_updated.emit()
+            self.mark_session_persisted(account.id if account else None)
 
             self._set_state(
                 RecorderState.JOINING,

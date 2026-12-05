@@ -148,7 +148,7 @@ class RecordingsPage(QWidget):
             ops_layout.addWidget(locate_btn)
             ops_layout.addWidget(del_btn)
             self.table.setCellWidget(row, 6, ops)
-            self.table.setRowHeight(row, 38)
+            self.table.setRowHeight(row, 44)
 
     def _open_output_dir(self) -> None:
         out = self.orchestrator.settings.ensure_output_dir()

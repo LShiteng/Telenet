@@ -137,6 +137,9 @@ class AppSettings:
     prevent_sleep_while_recording: bool = True
     auto_dismiss_recording_popup: bool = True
     non_intrusive_mode: str = "send_to_back"  # "none" | "send_to_back" | "secondary_monitor"
+    # Persistent login state cache (avoids redundant QR popups once client session is logged in)
+    session_persisted: bool = False
+    last_login_verified_at: str = ""
 
     def ensure_obs_password(self) -> str:
         """Return plaintext OBS WebSocket password, generating and encrypting if absent."""
