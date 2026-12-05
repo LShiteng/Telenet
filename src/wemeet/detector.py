@@ -59,7 +59,15 @@ LOGIN_KEYWORDS = (
     "Log in",
 )
 LOBBY_KEYWORDS = ("加入会议", "快速会议", "预定会议", "Join", "Schedule")
-ENDED_KEYWORDS = ("会议已结束", "主持人已结束", "已被移出", "Meeting has ended")
+ENDED_KEYWORDS = (
+    "会议已结束",
+    "主持人已结束",
+    "已被移出",
+    "您已被主持人移出",
+    "已离开会议",
+    "Meeting has ended",
+    "removed from the meeting",
+)
 
 
 class WeMeetClientState(str, Enum):
@@ -122,6 +130,7 @@ class WeMeetSnapshot:
     meeting_window: WindowInfo | None = None
     meeting_code: str = ""
     meeting_ended_dialog: bool = False
+    lobby_confirmed: bool = False
     detail: str = ""
 
 
@@ -379,6 +388,7 @@ class WeMeetDetector:
                 pids=list(pid_map.keys()),
                 windows=windows,
                 meeting_ended_dialog=ended_detected,
+                lobby_confirmed=lobby_detected,
                 detail=f"腾讯会议已登录就绪 ({primary.title or primary.class_name}, {primary.width}x{primary.height})",
             )
 
@@ -387,5 +397,6 @@ class WeMeetDetector:
             pids=list(pid_map.keys()),
             windows=windows,
             meeting_ended_dialog=ended_detected,
+            lobby_confirmed=lobby_detected,
             detail=f"腾讯会议运行中 ({primary.title or primary.class_name}, {primary.width}x{primary.height})",
         )

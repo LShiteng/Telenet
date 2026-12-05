@@ -84,6 +84,38 @@ class WeMeetController:
                     logger.debug("Could not raise tray WeMeet window: %s", exc)
         return snap
 
+    def open_qr_login_page(self) -> WeMeetSnapshot:
+        """Launch and foreground Tencent Meeting, switching to QR code login if on login screen."""
+        snap = self.bring_client_to_front()
+        if snap.windows:
+            target = max(snap.windows, key=lambda w: w.area)
+            _bring_window_to_front(target.hwnd)
+            if snap.state == WeMeetClientState.LOGGED_OUT:
+                self._try_switch_to_qr_tab(target.hwnd)
+        return self.detector.inspect()
+
+    def _try_switch_to_qr_tab(self, hwnd: int) -> bool:
+        """Best-effort UIA switch to QR-code login tab on Tencent Meeting login window."""
+        qr_labels = ("扫码登录", "微信登录", "二维码登录", "QR")
+        try:
+            import uiautomation as auto
+
+            with auto.UIAutomationInitializerInThread():
+                root = auto.ControlFromHandle(hwnd)
+                if not root:
+                    return False
+                for label in qr_labels:
+                    ctrl = root.ButtonControl(SubName=label, searchDepth=6)
+                    if not ctrl.Exists(0.2):
+                        ctrl = root.TextControl(SubName=label, searchDepth=6)
+                    if ctrl.Exists(0.2):
+                        ctrl.Click()
+                        logger.info("Switched Tencent Meeting login window to '%s'.", label)
+                        return True
+        except Exception as exc:
+            logger.debug("QR tab switch skipped: %s", exc)
+        return False
+
     def ensure_logged_in(
         self,
         account: Account | None,
@@ -109,6 +141,11 @@ class WeMeetController:
                     snap = self.detector.inspect()
                     if snap.state != WeMeetClientState.LOGGED_OUT:
                         return snap
+            else:
+                # Directly bring up and switch to QR login screen for the user
+                if snap.windows:
+                    _bring_window_to_front(snap.windows[0].hwnd)
+                    self._try_switch_to_qr_tab(snap.windows[0].hwnd)
 
             msg = (
                 f"腾讯会议需要登录账号（{account.alias if account else '当前客户端'}），"

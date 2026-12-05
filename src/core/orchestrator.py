@@ -54,6 +54,8 @@ class ActiveSession:
     auto_leave_on_end: bool
     last_bound_hwnd: int = 0
     last_bound_title: str = ""
+    last_bound_area: int = 0
+    started_in_meeting: bool = True
     not_in_meeting_since: float | None = None
 
 
@@ -67,6 +69,7 @@ class RecordingOrchestrator(QObject):
     recordings_updated = Signal()
     accounts_updated = Signal()
     account_verify_finished = Signal(bool, str)  # (ok, message)
+    login_required = Signal(str)  # emitted when QR/client login dialog should pop up
     notification = Signal(str, str)  # (title, message)
     log_message = Signal(str)
 
@@ -376,7 +379,8 @@ class RecordingOrchestrator(QObject):
 
             def _on_login_prompt(msg: str) -> None:
                 self._set_state(RecorderState.WAITING_USER_LOGIN, msg)
-                self.notification.emit("腾讯会议需要人工验证登录", msg)
+                self.login_required.emit(msg)
+                self.notification.emit("腾讯会议需要扫码登录", msg)
 
             snap = self.wemeet.ensure_logged_in(
                 account,
@@ -468,6 +472,7 @@ class RecordingOrchestrator(QObject):
         with self._lock:
             self._stop_recording_requested = False
             self._leave_on_manual_stop = False
+            self._popup_check_counter = 0
             self._session = ActiveSession(
                 recording=rec,
                 task=task,
@@ -477,6 +482,8 @@ class RecordingOrchestrator(QObject):
                 auto_leave_on_end=auto_leave_on_end,
                 last_bound_hwnd=window.hwnd if window else 0,
                 last_bound_title=window.title if window else "",
+                last_bound_area=window.area if window else 0,
+                started_in_meeting=(trigger_source != "manual" or window is not None),
             )
 
         self._set_state(RecorderState.RECORDING, f"正在录制：{title}")
@@ -660,22 +667,20 @@ class RecordingOrchestrator(QObject):
                 if self.wemeet.dismiss_recording_notice_popup(snap.windows):
                     self._log("已自动关闭腾讯会议官方“正在录制”提示弹框，防止遮挡画面。")
 
-        # 4. Meeting window rebind & end detection
-        if session.trigger_source == "manual":
-            # In manual recording mode, stay recording until user clicks stop or target window disappears
-            if snap.meeting_window and (
-                snap.meeting_window.hwnd != session.last_bound_hwnd
-                or snap.meeting_window.title != session.last_bound_title
-            ):
-                try:
-                    self.obs.bind_wemeet_sources(snap.meeting_window)
-                    session.last_bound_hwnd = snap.meeting_window.hwnd
-                    session.last_bound_title = snap.meeting_window.title
-                except Exception as exc:
-                    logger.debug("Manual rebind failed: %s", exc)
+        # 4. Unified meeting-end detection & dynamic window rebind (applies to ALL modes)
+        # 4a. Explicit "meeting ended / removed" dialog -> stop promptly
+        if snap.meeting_ended_dialog:
+            if session.not_in_meeting_since is None:
+                session.not_in_meeting_since = now_mono
+            elif (now_mono - session.not_in_meeting_since) >= min(2.0, self.settings.end_grace_seconds):
+                self._finalize_active_session(
+                    reason="检测到腾讯会议“会议已结束”提示", should_leave=False
+                )
             return
 
-        if snap.state == WeMeetClientState.IN_MEETING and not snap.meeting_ended_dialog:
+        # 4b. Still actively in meeting -> keep recording & rebind if HWND/title changed
+        if snap.state == WeMeetClientState.IN_MEETING:
+            session.started_in_meeting = True
             session.not_in_meeting_since = None
             win = snap.meeting_window
             if win and (
@@ -686,25 +691,56 @@ class RecordingOrchestrator(QObject):
                     self.obs.bind_wemeet_sources(win)
                     session.last_bound_hwnd = win.hwnd
                     session.last_bound_title = win.title
+                    session.last_bound_area = win.area
                     self._log(f"检测到会议窗口变化，已动态重绑画面：{win.title}")
                 except Exception as exc:
                     logger.debug("Dynamic rebind failed: %s", exc)
-        else:
-            # For nxui scheduled/immediate joins, also keep recording as long as the bound meeting HWND still exists
-            bound_still_alive = session.last_bound_hwnd != 0 and any(
-                w.hwnd == session.last_bound_hwnd for w in snap.windows
-            )
-            if bound_still_alive and not snap.meeting_ended_dialog:
-                session.not_in_meeting_since = None
-                return
+            return
 
-            # Grace period before declaring meeting ended
+        # 4c. Client completely exited -> meeting ended
+        if snap.state == WeMeetClientState.NOT_RUNNING:
             if session.not_in_meeting_since is None:
                 session.not_in_meeting_since = now_mono
             elif (now_mono - session.not_in_meeting_since) >= self.settings.end_grace_seconds:
                 self._finalize_active_session(
-                    reason="检测到会议已结束或已退出", should_leave=False
+                    reason="检测到腾讯会议客户端已关闭", should_leave=False
                 )
+            return
+
+        # 4d. Check whether our bound meeting window is still open and hasn't reverted to lobby
+        bound_win = next(
+            (w for w in snap.windows if session.last_bound_hwnd and w.hwnd == session.last_bound_hwnd),
+            None,
+        )
+        reverted_to_lobby = bool(
+            snap.lobby_confirmed
+            or (
+                bound_win is not None
+                and session.last_bound_area > 0
+                and bound_win.area < int(session.last_bound_area * 0.65)
+            )
+        )
+
+        # In manual mode started before entering a meeting, wait until meeting window closes or lobby returns
+        if bound_win is not None and not reverted_to_lobby and session.trigger_source == "manual":
+            session.not_in_meeting_since = None
+            return
+
+        # For scheduled/immediate/auto_watch (or when bound meeting window closed / reverted to lobby):
+        # stop recording automatically after end_grace_seconds!
+        if bound_win is None or reverted_to_lobby or snap.state == WeMeetClientState.LOGGED_IN_IDLE:
+            if session.not_in_meeting_since is None:
+                session.not_in_meeting_since = now_mono
+                self._log(
+                    f"检测到会议可能已结束，等待 {self.settings.end_grace_seconds} 秒确认后自动结束录屏..."
+                )
+            elif (now_mono - session.not_in_meeting_since) >= self.settings.end_grace_seconds:
+                self._finalize_active_session(
+                    reason="会议已结束，自动结束录屏并保存 MP4", should_leave=False
+                )
+            return
+
+        session.not_in_meeting_since = None
 
     def capture_live_preview_frame(
         self,

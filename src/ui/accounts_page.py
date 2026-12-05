@@ -151,8 +151,12 @@ class AccountsPage(QWidget):
         left.addWidget(self.client_status_label)
         s_layout.addLayout(left, 1)
 
-        self.verify_btn = QPushButton("唤起客户端并验证登录态")
-        self.verify_btn.setObjectName("PrimaryButton")
+        self.qr_btn = QPushButton("📱 弹出扫码登录页面")
+        self.qr_btn.setObjectName("PrimaryButton")
+        self.qr_btn.clicked.connect(self._open_qr_dialog)
+        s_layout.addWidget(self.qr_btn)
+
+        self.verify_btn = QPushButton("检测当前登录态")
         self.verify_btn.clicked.connect(lambda: self._trigger_verify(None))
         s_layout.addWidget(self.verify_btn)
         root.addWidget(status_card)
@@ -232,6 +236,13 @@ class AccountsPage(QWidget):
             ops_layout.addWidget(del_btn)
             self.table.setCellWidget(row, 5, ops)
             self.table.setRowHeight(row, 38)
+
+    def _open_qr_dialog(self) -> None:
+        from src.ui.qr_login_dialog import QRLoginDialog
+
+        dlg = QRLoginDialog(self.db, self.orchestrator, parent=self)
+        dlg.exec()
+        self.refresh()
 
     def _trigger_verify(self, account_id: int | None) -> None:
         self.verify_btn.setEnabled(False)

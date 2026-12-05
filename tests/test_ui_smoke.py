@@ -11,6 +11,7 @@ from src.core.orchestrator import RecordingOrchestrator
 from src.storage.config import AppSettings, SettingsManager
 from src.storage.database import Database
 from src.ui.main_window import MainWindow
+from src.ui.qr_login_dialog import QRLoginDialog
 
 
 def test_main_window_offscreen_smoke(tmp_path: Path):
@@ -24,6 +25,10 @@ def test_main_window_offscreen_smoke(tmp_path: Path):
     for idx in range(5):
         win._switch_page(idx)
     assert win.stack.count() == 5
+
+    qr_dlg = QRLoginDialog(db, orch, auto_launch_client=False, parent=win)
+    qr_dlg.close()
+
     win.tray.hide()
     win.close()
     app.processEvents()

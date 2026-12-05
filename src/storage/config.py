@@ -110,7 +110,7 @@ class AppSettings:
     # Trigger & watcher behavior
     auto_watch_enabled: bool = True
     pre_join_seconds: int = 60
-    end_grace_seconds: int = 8
+    end_grace_seconds: int = 5
     poll_interval_seconds: float = 2.0
 
     # OBS configuration (isolated profile & port)

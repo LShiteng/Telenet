@@ -229,3 +229,93 @@ def test_scheduled_task_join_record_and_manual_stop_leave(tmp_path: Path):
     assert len(recs) == 1
     assert recs[0].status == "completed"
     assert Path(recs[0].mp4_path).is_file()
+
+
+def test_meeting_ended_dialog_and_manual_mode_auto_stop(tmp_path: Path):
+    sm = SettingsManager(tmp_path / "settings.json")
+    settings = AppSettings(output_dir=str(tmp_path / "out"), end_grace_seconds=0)
+    sm.save(settings)
+    db = Database(tmp_path / "app.db")
+
+    detector = FakeDetector()
+    win1 = _win(3001, "手动会议 - 555 666 777")
+    detector.snapshot = WeMeetSnapshot(
+        state=WeMeetClientState.IN_MEETING,
+        windows=[win1],
+        meeting_window=win1,
+        meeting_code="555666777",
+    )
+    wemeet = FakeWeMeetController(detector, win1)
+    obs = FakeOBSController(lambda: _make_sample_mkv(tmp_path / "raw_manual.mkv"))
+    power = FakePowerGuard()
+
+    orch = RecordingOrchestrator(
+        settings_manager=sm,
+        db=db,
+        detector=detector,  # type: ignore[arg-type]
+        wemeet_ctrl=wemeet,  # type: ignore[arg-type]
+        obs_ctrl=obs,  # type: ignore[arg-type]
+        power_guard=power,  # type: ignore[arg-type]
+    )
+
+    orch._manual_record_worker()
+    assert orch.state == RecorderState.RECORDING
+
+    # Meeting ends (window closes -> back to lobby) -> manual recording must ALSO auto-stop!
+    detector.snapshot = WeMeetSnapshot(
+        state=WeMeetClientState.LOGGED_IN_IDLE,
+        windows=[],
+        lobby_confirmed=True,
+    )
+    orch.poll_once()
+    orch.poll_once()
+    assert orch.state == RecorderState.IDLE
+    recs = db.list_recordings()
+    assert len(recs) == 1
+    assert recs[0].status == "completed"
+    assert Path(recs[0].mp4_path).is_file()
+
+
+def test_meeting_ended_dialog_triggers_auto_stop(tmp_path: Path):
+    sm = SettingsManager(tmp_path / "settings.json")
+    settings = AppSettings(output_dir=str(tmp_path / "out"), end_grace_seconds=0)
+    sm.save(settings)
+    db = Database(tmp_path / "app.db")
+
+    detector = FakeDetector()
+    win1 = _win(4001, "主持人结束会议测试")
+    wemeet = FakeWeMeetController(detector, win1)
+    obs = FakeOBSController(lambda: _make_sample_mkv(tmp_path / "raw_ended.mkv"))
+    power = FakePowerGuard()
+
+    orch = RecordingOrchestrator(
+        settings_manager=sm,
+        db=db,
+        detector=detector,  # type: ignore[arg-type]
+        wemeet_ctrl=wemeet,  # type: ignore[arg-type]
+        obs_ctrl=obs,  # type: ignore[arg-type]
+        power_guard=power,  # type: ignore[arg-type]
+    )
+
+    task = db.create_task(
+        title="主持人结束测试",
+        meeting_code="111222333",
+        trigger_type="once",
+        start_time="2026-12-06 10:00:00",
+    )
+    orch.execute_meeting_task(task, "scheduled")
+    assert orch.state == RecorderState.RECORDING
+
+    # Host ends meeting -> dialog appears while window still open
+    detector.snapshot = WeMeetSnapshot(
+        state=WeMeetClientState.IN_MEETING,
+        windows=[win1],
+        meeting_window=win1,
+        meeting_ended_dialog=True,
+    )
+    orch.poll_once()
+    orch.poll_once()
+    assert orch.state == RecorderState.IDLE
+    recs = db.list_recordings()
+    assert len(recs) == 1
+    assert recs[0].status == "completed"

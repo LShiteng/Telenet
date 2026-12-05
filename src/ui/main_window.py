@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,12 +25,13 @@ from src.core.orchestrator import RecorderState, RecordingOrchestrator
 from src.storage.database import Database
 from src.ui.accounts_page import AccountsPage
 from src.ui.preview_page import PreviewPage
+from src.ui.qr_login_dialog import QRLoginDialog
 from src.ui.recordings_page import RecordingsPage
 from src.ui.settings_page import SettingsPage
 from src.ui.tasks_page import TasksPage
 from src.ui.theme import build_app_icon
 from src.ui.tray import SystemTrayController
-from src.wemeet.detector import WeMeetSnapshot
+from src.wemeet.detector import WeMeetClientState, WeMeetSnapshot
 
 
 class MainWindow(QMainWindow):
@@ -48,6 +49,8 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._build_tray()
         self._connect_signals()
+        self._qr_dialog: QRLoginDialog | None = None
+        QTimer.singleShot(1200, self._check_initial_login)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -129,6 +132,10 @@ class MainWindow(QMainWindow):
         self.timer_label = QLabel("")
         self.timer_label.setStyleSheet("color: #f87171; font-weight: 700; font-size: 14px;")
         tb_layout.addWidget(self.timer_label)
+
+        self.qr_login_btn = QPushButton("📱 扫码登录")
+        self.qr_login_btn.clicked.connect(lambda: self.show_qr_login_dialog())
+        tb_layout.addWidget(self.qr_login_btn)
 
         self.manual_rec_btn = QPushButton("立即录屏当前会议")
         self.manual_rec_btn.setObjectName("PrimaryButton")
@@ -222,6 +229,7 @@ class MainWindow(QMainWindow):
         self.orchestrator.account_verify_finished.connect(
             self.accounts_page.on_verify_finished
         )
+        self.orchestrator.login_required.connect(self.show_qr_login_dialog)
         self.orchestrator.recordings_updated.connect(self.recordings_page.refresh)
         self.orchestrator.notification.connect(self.tray.notify)
         self.orchestrator.log_message.connect(self.log_box.appendPlainText)
@@ -239,6 +247,33 @@ class MainWindow(QMainWindow):
             self.recordings_page.refresh()
         elif idx == 4:
             self.settings_page.refresh_diagnostics()
+
+    def _check_initial_login(self) -> None:
+        """On startup, if Tencent Meeting is not running or logged out, directly pop up QR login."""
+        try:
+            snap = self.orchestrator.detector.inspect()
+            if snap.state in (WeMeetClientState.NOT_RUNNING, WeMeetClientState.LOGGED_OUT):
+                self.show_qr_login_dialog(
+                    "检测到本机腾讯会议尚未登录，已为你自动拉起扫码登录页面，请扫码完成后即可使用自动录屏。"
+                )
+        except Exception:
+            pass
+
+    def show_qr_login_dialog(self, prompt_message: str = "") -> None:
+        if self._qr_dialog is not None and self._qr_dialog.isVisible():
+            self._qr_dialog.raise_()
+            self._qr_dialog.activateWindow()
+            return
+        self._qr_dialog = QRLoginDialog(
+            self.db,
+            self.orchestrator,
+            prompt_message=prompt_message,
+            auto_launch_client=True,
+            parent=self,
+        )
+        self._qr_dialog.show()
+        self._qr_dialog.raise_()
+        self._qr_dialog.activateWindow()
 
     def _toggle_logs(self) -> None:
         visible = not self.log_box.isVisible()
