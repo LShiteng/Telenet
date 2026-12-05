@@ -101,7 +101,17 @@ class SettingsPage(QWidget):
         form.addRow("本地录屏保存目录：", out_row)
 
         self.auto_watch_cb = QCheckBox("开启手动入会后台自动监听录屏")
-        form.addRow("后台监听：", self.auto_watch_cb)
+        form.addRow("后台监听总开关：", self.auto_watch_cb)
+
+        watch_plat_row = QHBoxLayout()
+        self.watch_wemeet_cb = QCheckBox("腾讯会议")
+        self.watch_zoom_cb = QCheckBox("Zoom")
+        self.watch_gmeet_cb = QCheckBox("Google Meet 独立窗")
+        watch_plat_row.addWidget(self.watch_wemeet_cb)
+        watch_plat_row.addWidget(self.watch_zoom_cb)
+        watch_plat_row.addWidget(self.watch_gmeet_cb)
+        watch_plat_row.addStretch()
+        form.addRow("监听平台：", watch_plat_row)
 
         self.capture_combo = QComboBox()
         self.capture_combo.addItem("WGC 窗口捕获（推荐：仅录腾讯会议，允许遮挡）", "wgc")
@@ -155,6 +165,14 @@ class SettingsPage(QWidget):
 
         self.wemeet_exe_edit = QLineEdit()
         form.addRow("腾讯会议路径：", self.wemeet_exe_edit)
+
+        self.zoom_exe_edit = QLineEdit()
+        self.zoom_exe_edit.setPlaceholderText("可选：未安装 Zoom 可留空")
+        form.addRow("Zoom 客户端路径：", self.zoom_exe_edit)
+
+        self.meet_browser_edit = QLineEdit()
+        self.meet_browser_edit.setPlaceholderText("推荐使用 Edge/Chrome（独立配置文件防串音）")
+        form.addRow("Google Meet 浏览器：", self.meet_browser_edit)
 
         self.obs_exe_edit = QLineEdit()
         form.addRow("OBS Studio 路径：", self.obs_exe_edit)
@@ -245,6 +263,9 @@ class SettingsPage(QWidget):
         s = self.orchestrator.settings
         self.output_dir_edit.setText(s.output_dir)
         self.auto_watch_cb.setChecked(s.auto_watch_enabled)
+        self.watch_wemeet_cb.setChecked(s.watch_wemeet)
+        self.watch_zoom_cb.setChecked(s.watch_zoom)
+        self.watch_gmeet_cb.setChecked(s.watch_google_meet)
         idx = self.capture_combo.findData(s.capture_mode)
         if idx >= 0:
             self.capture_combo.setCurrentIndex(idx)
@@ -263,6 +284,8 @@ class SettingsPage(QWidget):
         self.dismiss_popup_cb.setChecked(s.auto_dismiss_recording_popup)
         self.tray_close_cb.setChecked(s.minimize_to_tray_on_close)
         self.wemeet_exe_edit.setText(s.wemeet_exe)
+        self.zoom_exe_edit.setText(s.zoom_exe)
+        self.meet_browser_edit.setText(s.meet_browser_exe)
         self.obs_exe_edit.setText(s.obs_exe)
         self.obs_port_spin.setValue(s.obs_ws_port)
         self.ffmpeg_exe_edit.setText(s.ffmpeg_exe)
@@ -279,6 +302,9 @@ class SettingsPage(QWidget):
             self.orchestrator.settings,
             output_dir=self.output_dir_edit.text().strip() or r"D:\WeMeetRecordings",
             auto_watch_enabled=self.auto_watch_cb.isChecked(),
+            watch_wemeet=self.watch_wemeet_cb.isChecked(),
+            watch_zoom=self.watch_zoom_cb.isChecked(),
+            watch_google_meet=self.watch_gmeet_cb.isChecked(),
             capture_mode=str(self.capture_combo.currentData()),
             record_microphone=self.mic_cb.isChecked(),
             obs_encoder=str(self.encoder_combo.currentData()),
@@ -292,6 +318,8 @@ class SettingsPage(QWidget):
             auto_dismiss_recording_popup=self.dismiss_popup_cb.isChecked(),
             minimize_to_tray_on_close=self.tray_close_cb.isChecked(),
             wemeet_exe=self.wemeet_exe_edit.text().strip(),
+            zoom_exe=self.zoom_exe_edit.text().strip(),
+            meet_browser_exe=self.meet_browser_edit.text().strip(),
             obs_exe=self.obs_exe_edit.text().strip(),
             obs_ws_port=self.obs_port_spin.value(),
             ffmpeg_exe=self.ffmpeg_exe_edit.text().strip(),

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.orchestrator import RecordingOrchestrator
+from src.platforms import PLATFORM_LABELS
 from src.wemeet.detector import WindowInfo
 
 
@@ -155,15 +156,16 @@ class PreviewPage(QWidget):
 
     def refresh_window_list(self) -> None:
         prev_data = self.source_combo.currentData()
-        snap = self.orchestrator.detector.inspect()
-        self._windows_cache = list(snap.windows)
+        all_items = self.orchestrator.list_all_meeting_windows()
+        self._windows_cache = [w for _plat, w in all_items]
 
         self.source_combo.blockSignals(True)
         self.source_combo.clear()
-        self.source_combo.addItem("自动锁定腾讯会议窗口（推荐，优先会议/投屏窗）", ("auto", None))
+        self.source_combo.addItem("自动锁定当前会议窗口（腾讯会议 / Zoom / Google Meet）", ("auto", None))
         self.source_combo.addItem("显示器整屏捕获（全屏投屏 / 防黑屏兜底）", ("monitor", None))
-        for w in self._windows_cache:
-            label = f"窗口：{w.title or w.class_name} ({w.width}x{w.height})"
+        for plat, w in all_items:
+            p_tag = PLATFORM_LABELS.get(plat, plat)
+            label = f"[{p_tag}] {w.title or w.class_name} ({w.width}x{w.height})"
             if w.is_minimized:
                 label += " [已最小化]"
             self.source_combo.addItem(label, ("window", w.hwnd))

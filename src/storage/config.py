@@ -99,9 +99,40 @@ def detect_ffprobe_exe() -> str:
     return shutil.which("ffprobe") or ""
 
 
+def detect_zoom_exe() -> str:
+    """Locate Zoom desktop client executable."""
+    appdata = os.environ.get("APPDATA", "")
+    candidates = [
+        str(Path(appdata) / "Zoom" / "bin" / "Zoom.exe") if appdata else "",
+        r"C:\Program Files\Zoom\bin\Zoom.exe",
+        r"C:\Program Files (x86)\Zoom\bin\Zoom.exe",
+    ]
+    for path in candidates:
+        if path and Path(path).is_file():
+            return path
+    return ""
+
+
+def detect_meet_browser_exe() -> str:
+    """Locate Edge (preferred for audio isolation from daily Chrome) or Chrome for Google Meet."""
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for path in candidates:
+        if Path(path).is_file():
+            return path
+    return ""
+
+
 @dataclass
 class AppSettings:
     wemeet_exe: str = field(default_factory=detect_wemeet_exe)
+    zoom_exe: str = field(default_factory=detect_zoom_exe)
+    meet_browser_exe: str = field(default_factory=detect_meet_browser_exe)
+    meet_cdp_port: int = 9229
     obs_exe: str = field(default_factory=detect_obs_exe)
     ffmpeg_exe: str = field(default_factory=detect_ffmpeg_exe)
     ffprobe_exe: str = field(default_factory=detect_ffprobe_exe)
@@ -109,6 +140,9 @@ class AppSettings:
 
     # Trigger & watcher behavior
     auto_watch_enabled: bool = True
+    watch_wemeet: bool = True
+    watch_zoom: bool = True
+    watch_google_meet: bool = True
     pre_join_seconds: int = 60
     end_grace_seconds: int = 5
     poll_interval_seconds: float = 2.0
@@ -200,6 +234,16 @@ class SettingsManager:
             detected = detect_ffprobe_exe()
             if detected:
                 settings.ffprobe_exe = detected
+                changed = True
+        if not settings.zoom_exe or not Path(settings.zoom_exe).is_file():
+            detected = detect_zoom_exe()
+            if detected:
+                settings.zoom_exe = detected
+                changed = True
+        if not settings.meet_browser_exe or not Path(settings.meet_browser_exe).is_file():
+            detected = detect_meet_browser_exe()
+            if detected:
+                settings.meet_browser_exe = detected
                 changed = True
         if not settings.obs_ws_password_enc:
             settings.ensure_obs_password()

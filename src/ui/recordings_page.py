@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.orchestrator import RecordingOrchestrator
+from src.platforms import PLATFORM_LABELS
 from src.storage.database import Database, RecordingRecord
 
 SOURCE_LABELS = {
@@ -113,9 +114,9 @@ class RecordingsPage(QWidget):
             self.table.setItem(row, 0, QTableWidgetItem(rec.started_at))
             self.table.setItem(row, 1, QTableWidgetItem(rec.title))
             self.table.setItem(row, 2, QTableWidgetItem(rec.meeting_code or "-"))
-            self.table.setItem(
-                row, 3, QTableWidgetItem(SOURCE_LABELS.get(rec.trigger_source, rec.trigger_source))
-            )
+            plat_tag = PLATFORM_LABELS.get(rec.platform, rec.platform)
+            src_tag = SOURCE_LABELS.get(rec.trigger_source, rec.trigger_source)
+            self.table.setItem(row, 3, QTableWidgetItem(f"{plat_tag} · {src_tag}"))
             self.table.setItem(row, 4, QTableWidgetItem(_fmt_duration(rec.duration_seconds)))
 
             if rec.status == "completed":

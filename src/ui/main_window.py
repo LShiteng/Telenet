@@ -47,7 +47,7 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._qr_dialog: QRLoginDialog | None = None
 
-        self.setWindowTitle("WeMeet AutoRecorder // 智能腾讯会议录屏终端")
+        self.setWindowTitle("WeMeet AutoRecorder // 多平台智能会议录屏终端 (腾讯会议 · Zoom · Google Meet)")
         self.setWindowIcon(build_app_icon(recording=False))
         self.resize(1200, 760)
         self.setMinimumSize(980, 640)
@@ -86,7 +86,7 @@ class MainWindow(QMainWindow):
         brand.setStyleSheet(
             "font-size: 16px; font-weight: 800; color: #f8fafc; letter-spacing: 1px;"
         )
-        sub = QLabel("AUTO CAPTURE · v0.3")
+        sub = QLabel("MULTI-PLATFORM · v0.4")
         sub.setStyleSheet(
             "font-size: 10px; font-weight: 700; color: #22d3ee; letter-spacing: 1.2px;"
         )

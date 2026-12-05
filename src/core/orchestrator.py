@@ -16,6 +16,10 @@ from apscheduler.triggers.date import DateTrigger
 from PySide6.QtCore import QObject, Signal
 
 from src.core.power import PowerGuard
+from src.platforms import PLATFORM_LABELS
+from src.platforms.google_meet import GoogleMeetController, GoogleMeetDetector
+from src.platforms.parser import parse_meeting_input
+from src.platforms.zoom import ZoomController, ZoomDetector
 from src.recorder.obs_controller import OBSController
 from src.recorder.remuxer import build_output_mp4_path, remux_mkv_to_mp4
 from src.storage.config import AppSettings, SettingsManager
@@ -52,6 +56,7 @@ class ActiveSession:
     started_monotonic: float
     max_duration_seconds: float | None
     auto_leave_on_end: bool
+    platform: str = "wemeet"
     last_bound_hwnd: int = 0
     last_bound_title: str = ""
     last_bound_area: int = 0
@@ -80,6 +85,10 @@ class RecordingOrchestrator(QObject):
         db: Database,
         detector: WeMeetDetector | None = None,
         wemeet_ctrl: WeMeetController | None = None,
+        zoom_detector: ZoomDetector | None = None,
+        zoom_ctrl: ZoomController | None = None,
+        google_meet_detector: GoogleMeetDetector | None = None,
+        google_meet_ctrl: GoogleMeetController | None = None,
         obs_ctrl: OBSController | None = None,
         power_guard: PowerGuard | None = None,
     ) -> None:
@@ -91,6 +100,18 @@ class RecordingOrchestrator(QObject):
         self.wemeet = wemeet_ctrl or WeMeetController(
             self.settings.wemeet_exe, detector=self.detector
         )
+        self.zoom_detector = zoom_detector or ZoomDetector()
+        self.zoom = zoom_ctrl or ZoomController(
+            self.settings.zoom_exe, detector=self.zoom_detector
+        )
+        self.google_meet_detector = google_meet_detector or GoogleMeetDetector(
+            cdp_port=self.settings.meet_cdp_port
+        )
+        self.google_meet = google_meet_ctrl or GoogleMeetController(
+            self.settings.meet_browser_exe,
+            cdp_port=self.settings.meet_cdp_port,
+            detector=self.google_meet_detector,
+        )
         self.obs = obs_ctrl or OBSController(self.settings)
         self.power_guard = power_guard or PowerGuard()
 
@@ -100,7 +121,11 @@ class RecordingOrchestrator(QObject):
         self._stop_event = threading.Event()
         self._stop_recording_requested = False
         self._leave_on_manual_stop = False
-        self._consecutive_in_meeting = 0
+        self._consecutive_in_meeting: dict[str, int] = {
+            "wemeet": 0,
+            "zoom": 0,
+            "google_meet": 0,
+        }
         self._popup_check_counter = 0
         self._pinned_preview_window: WindowInfo | None = None
         self._pinned_monitor_mode: bool = False
@@ -155,9 +180,50 @@ class RecordingOrchestrator(QObject):
         self.settings = new_settings
         self.settings_manager.save(new_settings)
         self.wemeet.wemeet_exe = new_settings.wemeet_exe
+        self.zoom.zoom_exe = new_settings.zoom_exe
+        self.google_meet.browser_exe = new_settings.meet_browser_exe
+        self.google_meet.cdp_port = new_settings.meet_cdp_port
+        self.google_meet_detector.cdp_port = new_settings.meet_cdp_port
         self.obs.update_settings(new_settings)
         self.reload_scheduler()
         self._log("设置已保存并生效。")
+
+    def _inspect_platform(self, platform: str) -> WeMeetSnapshot:
+        if platform == "zoom":
+            return self.zoom_detector.inspect()
+        if platform == "google_meet":
+            return self.google_meet_detector.inspect()
+        return self.detector.inspect()
+
+    def _leave_platform(self, platform: str) -> bool:
+        if platform == "zoom":
+            return self.zoom.leave_meeting()
+        if platform == "google_meet":
+            return self.google_meet.leave_meeting()
+        return self.wemeet.leave_meeting()
+
+    def _dismiss_platform_popup(self, platform: str, windows: list[WindowInfo]) -> bool:
+        if platform == "zoom":
+            return self.zoom.dismiss_recording_notice_popup(windows)
+        if platform == "google_meet":
+            return self.google_meet.dismiss_recording_notice_popup(windows)
+        return self.wemeet.dismiss_recording_notice_popup(windows)
+
+    def list_all_meeting_windows(self) -> list[tuple[str, WindowInfo]]:
+        """Enumerate visible windows across Tencent Meeting, Zoom, and Google Meet."""
+        items: list[tuple[str, WindowInfo]] = []
+        for plat in ("wemeet", "zoom", "google_meet"):
+            try:
+                snap = self._inspect_platform(plat)
+                for w in snap.windows:
+                    items.append((plat, w))
+            except Exception:
+                continue
+        return items
+
+    def open_google_meet_login(self) -> None:
+        self.google_meet.open_google_login()
+        self._log("已打开 Google Meet 独立浏览器窗口，请登录一次 Google 账号即可持久化复用。")
 
     def set_auto_watch_enabled(self, enabled: bool) -> None:
         self.settings.auto_watch_enabled = enabled
@@ -232,16 +298,26 @@ class RecordingOrchestrator(QObject):
         title: str,
         meeting_code: str,
         meeting_password: str = "",
+        platform: str = "auto",
+        meeting_url: str = "",
         account_id: int | None = None,
         max_duration_minutes: int = 180,
         mute_mic: bool = True,
         disable_camera: bool = True,
         auto_leave_on_end: bool = True,
     ) -> MeetingTask:
+        parsed = parse_meeting_input(
+            meeting_url or meeting_code,
+            explicit_platform=platform,
+            explicit_password=meeting_password,
+        )
+        plat_name = PLATFORM_LABELS.get(parsed.platform, parsed.platform)
         task = self.db.create_task(
-            title=title or f"快速录屏_{meeting_code}",
-            meeting_code=meeting_code,
-            meeting_password=meeting_password,
+            title=title or f"{plat_name}_{parsed.meeting_code}",
+            meeting_code=parsed.meeting_code,
+            meeting_password=parsed.meeting_password,
+            platform=parsed.platform,
+            meeting_url=parsed.meeting_url,
             account_id=account_id,
             trigger_type="immediate",
             start_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -371,19 +447,31 @@ class RecordingOrchestrator(QObject):
             self.notification.emit("无法重复开录", "当前已在录屏或执行任务中。")
             return
         try:
-            snap = self.detector.inspect()
-            target_win = snap.meeting_window or (
-                max(snap.windows, key=lambda w: w.area) if snap.windows else None
+            # Prefer whichever platform is currently in a meeting
+            chosen_platform = "wemeet"
+            chosen_snap = self.detector.inspect()
+            for plat in ("wemeet", "zoom", "google_meet"):
+                sn = self._inspect_platform(plat)
+                if sn.state == WeMeetClientState.IN_MEETING:
+                    chosen_platform = plat
+                    chosen_snap = sn
+                    break
+            target_win = chosen_snap.meeting_window or (
+                max(chosen_snap.windows, key=lambda w: w.area)
+                if chosen_snap.windows
+                else None
             )
+            plat_label = PLATFORM_LABELS.get(chosen_platform, chosen_platform)
             title = (
                 (target_win.title if target_win and target_win.title else "")
-                or "腾讯会议手动录屏"
+                or f"{plat_label}手动录屏"
             )
             self._begin_recording_session(
                 window=target_win,
                 title=title,
-                meeting_code=snap.meeting_code,
+                meeting_code=chosen_snap.meeting_code,
                 trigger_source="manual",
+                platform=chosen_platform,
                 task=None,
                 max_duration_seconds=None,
                 auto_leave_on_end=False,
@@ -413,6 +501,8 @@ class RecordingOrchestrator(QObject):
             self.power_guard.acquire()
 
         previous_fg_hwnd = get_foreground_hwnd()
+        platform = task.platform or "wemeet"
+        plat_label = PLATFORM_LABELS.get(platform, platform)
         account = (
             self.db.get_account(task.account_id)
             if task.account_id is not None
@@ -420,49 +510,80 @@ class RecordingOrchestrator(QObject):
         )
 
         try:
-            self._set_state(
-                RecorderState.ENSURING_LOGIN, f"准备账号并启动腾讯会议（{task.title}）"
-            )
+            if platform == "wemeet":
+                self._set_state(
+                    RecorderState.ENSURING_LOGIN, f"准备账号并启动腾讯会议（{task.title}）"
+                )
 
-            def _on_login_prompt(msg: str) -> None:
-                self._set_state(RecorderState.WAITING_USER_LOGIN, msg)
-                self.login_required.emit(msg)
-                self.notification.emit("腾讯会议需要扫码登录", msg)
+                def _on_login_prompt(msg: str) -> None:
+                    self._set_state(RecorderState.WAITING_USER_LOGIN, msg)
+                    self.login_required.emit(msg)
+                    self.notification.emit("腾讯会议需要扫码登录", msg)
 
-            snap = self.wemeet.ensure_logged_in(
-                account,
-                on_user_action_required=_on_login_prompt,
-                wait_timeout_seconds=180.0,
-            )
-            if snap.state not in (
-                WeMeetClientState.LOGGED_IN_IDLE,
-                WeMeetClientState.IN_MEETING,
-                WeMeetClientState.WAITING_ROOM,
-            ):
-                raise RuntimeError(f"腾讯会议未完成登录，无法自动入会: {snap.detail}")
+                snap = self.wemeet.ensure_logged_in(
+                    account,
+                    on_user_action_required=_on_login_prompt,
+                    wait_timeout_seconds=180.0,
+                )
+                if snap.state not in (
+                    WeMeetClientState.LOGGED_IN_IDLE,
+                    WeMeetClientState.IN_MEETING,
+                    WeMeetClientState.WAITING_ROOM,
+                ):
+                    raise RuntimeError(f"腾讯会议未完成登录，无法自动入会: {snap.detail}")
 
-            self.mark_session_persisted(account.id if account else None)
+                self.mark_session_persisted(account.id if account else None)
 
-            self._set_state(
-                RecorderState.JOINING,
-                f"正在自动加入会议 {task.meeting_code}（{task.title}）...",
-            )
-            snap = self.wemeet.join_meeting(
-                meeting_code=task.meeting_code,
-                meeting_password=task.get_meeting_password(),
-                display_name=account.display_name if account else "",
-                mute_mic=task.mute_mic,
-                disable_camera=task.disable_camera,
-                join_timeout_seconds=120.0,
-            )
+                self._set_state(
+                    RecorderState.JOINING,
+                    f"正在自动加入腾讯会议 {task.meeting_code}（{task.title}）...",
+                )
+                snap = self.wemeet.join_meeting(
+                    meeting_code=task.meeting_code,
+                    meeting_password=task.get_meeting_password(),
+                    display_name=account.display_name if account else "",
+                    mute_mic=task.mute_mic,
+                    disable_camera=task.disable_camera,
+                    join_timeout_seconds=120.0,
+                )
+            elif platform == "zoom":
+                self._set_state(
+                    RecorderState.JOINING,
+                    f"正在自动加入 Zoom 会议 {task.meeting_code}（{task.title}）...",
+                )
+                snap = self.zoom.join_meeting(
+                    meeting_code=task.meeting_code,
+                    meeting_password=task.get_meeting_password(),
+                    meeting_url=task.meeting_url,
+                    display_name=account.display_name if account else "",
+                    join_timeout_seconds=120.0,
+                )
+            elif platform == "google_meet":
+                self._set_state(
+                    RecorderState.JOINING,
+                    f"正在独立浏览器中打开 Google Meet（{task.title}）...",
+                )
+                meet_url = task.meeting_url or f"https://meet.google.com/{task.meeting_code}"
+                snap = self.google_meet.join_meeting(
+                    meeting_url=meet_url,
+                    mute_mic=task.mute_mic,
+                    disable_camera=task.disable_camera,
+                    join_timeout_seconds=120.0,
+                )
+            else:
+                raise RuntimeError(f"不支持的会议平台: {platform}")
+
             if snap.state != WeMeetClientState.IN_MEETING:
-                raise RuntimeError(f"未能成功进入会议室（当前状态: {snap.state.value}）")
+                raise RuntimeError(
+                    f"未能成功进入 {plat_label} 会议室（当前状态: {snap.state.value}）"
+                )
 
             self._begin_recording_session(
                 window=snap.meeting_window,
                 title=task.title,
                 meeting_code=task.meeting_code or snap.meeting_code,
                 trigger_source=trigger_source,
+                platform=platform,
                 task=task,
                 max_duration_seconds=float(task.max_duration_minutes * 60)
                 if task.max_duration_minutes > 0
@@ -496,6 +617,7 @@ class RecordingOrchestrator(QObject):
         title: str,
         meeting_code: str,
         trigger_source: str,
+        platform: str = "wemeet",
         task: MeetingTask | None,
         max_duration_seconds: float | None,
         auto_leave_on_end: bool,
@@ -511,6 +633,7 @@ class RecordingOrchestrator(QObject):
             title=title,
             meeting_code=meeting_code,
             trigger_source=trigger_source,
+            platform=platform,
         )
         self.recordings_updated.emit()
 
@@ -525,14 +648,16 @@ class RecordingOrchestrator(QObject):
                 started_monotonic=time.monotonic(),
                 max_duration_seconds=max_duration_seconds,
                 auto_leave_on_end=auto_leave_on_end,
+                platform=platform,
                 last_bound_hwnd=window.hwnd if window else 0,
                 last_bound_title=window.title if window else "",
                 last_bound_area=window.area if window else 0,
                 started_in_meeting=(trigger_source != "manual" or window is not None),
             )
 
-        self._set_state(RecorderState.RECORDING, f"正在录制：{title}")
-        self.notification.emit("已自动开始录屏", f"会议「{title}」正在录制至本地。")
+        plat_label = PLATFORM_LABELS.get(platform, platform)
+        self._set_state(RecorderState.RECORDING, f"正在录制 [{plat_label}]：{title}")
+        self.notification.emit("已自动开始录屏", f"[{plat_label}] 「{title}」正在录制至本地。")
 
     def stop_current_recording(self, leave_meeting: bool = False) -> None:
         with self._lock:
@@ -570,8 +695,9 @@ class RecordingOrchestrator(QObject):
                     time.sleep(0.5)
 
             if should_leave:
-                self._log("按任务策略自动离开腾讯会议...")
-                self.wemeet.leave_meeting()
+                plat_label = PLATFORM_LABELS.get(session.platform, session.platform)
+                self._log(f"按任务策略自动离开 {plat_label} 会议...")
+                self._leave_platform(session.platform)
 
             if raw_mkv and raw_mkv.is_file():
                 target_mp4 = build_output_mp4_path(
@@ -640,41 +766,71 @@ class RecordingOrchestrator(QObject):
             self._stop_event.wait(max(0.5, float(self.settings.poll_interval_seconds)))
 
     def poll_once(self) -> WeMeetSnapshot:
-        """Execute a single watcher tick (also directly callable in unit tests)."""
-        snap = self.detector.inspect()
-        self.wemeet_status_updated.emit(snap)
+        """Execute a single multi-platform watcher tick (also directly callable in unit tests)."""
+        wemeet_snap = self.detector.inspect()
+        self.wemeet_status_updated.emit(wemeet_snap)
         current_state = self.state
 
         if current_state == RecorderState.IDLE:
-            if self.settings.auto_watch_enabled and snap.state == WeMeetClientState.IN_MEETING:
-                self._consecutive_in_meeting += 1
-                if self._consecutive_in_meeting >= 2:
-                    self._consecutive_in_meeting = 0
-                    win = snap.meeting_window
-                    title = (win.title if win and win.title else "") or (
-                        f"腾讯会议_{snap.meeting_code}" if snap.meeting_code else "腾讯会议"
-                    )
-                    self._log(f"监听模式检测到手动入会：{title}，正在自动启动录屏...")
-                    try:
-                        self._begin_recording_session(
-                            window=win,
-                            title=title,
-                            meeting_code=snap.meeting_code,
-                            trigger_source="auto_watch",
-                            task=None,
-                            max_duration_seconds=None,
-                            auto_leave_on_end=False,
+            if self.settings.auto_watch_enabled:
+                platform_checks: list[tuple[str, bool, WeMeetSnapshot | None]] = [
+                    ("wemeet", self.settings.watch_wemeet, wemeet_snap),
+                    ("zoom", self.settings.watch_zoom, None),
+                    ("google_meet", self.settings.watch_google_meet, None),
+                ]
+                for plat, enabled, pre_snap in platform_checks:
+                    if not enabled:
+                        self._consecutive_in_meeting[plat] = 0
+                        continue
+                    snap = pre_snap if pre_snap is not None else self._inspect_platform(plat)
+                    if snap.state == WeMeetClientState.IN_MEETING:
+                        self._consecutive_in_meeting[plat] = (
+                            self._consecutive_in_meeting.get(plat, 0) + 1
                         )
-                    except Exception as exc:
-                        self._log(f"监听模式启动录屏失败: {exc}")
-                        self.notification.emit("自动录屏启动失败", str(exc))
+                        if self._consecutive_in_meeting[plat] >= 2:
+                            for k in self._consecutive_in_meeting:
+                                self._consecutive_in_meeting[k] = 0
+                            win = snap.meeting_window
+                            plat_label = PLATFORM_LABELS.get(plat, plat)
+                            title = (win.title if win and win.title else "") or (
+                                f"{plat_label}_{snap.meeting_code}"
+                                if snap.meeting_code
+                                else plat_label
+                            )
+                            self._log(
+                                f"监听模式检测到 {plat_label} 手动入会：{title}，正在自动启动录屏..."
+                            )
+                            try:
+                                self._begin_recording_session(
+                                    window=win,
+                                    title=title,
+                                    meeting_code=snap.meeting_code,
+                                    trigger_source="auto_watch",
+                                    platform=plat,
+                                    task=None,
+                                    max_duration_seconds=None,
+                                    auto_leave_on_end=False,
+                                )
+                            except Exception as exc:
+                                self._log(f"监听模式启动录屏失败: {exc}")
+                                self.notification.emit("自动录屏启动失败", str(exc))
+                            break
+                    else:
+                        self._consecutive_in_meeting[plat] = 0
             else:
-                self._consecutive_in_meeting = 0
+                for k in self._consecutive_in_meeting:
+                    self._consecutive_in_meeting[k] = 0
 
         elif current_state == RecorderState.RECORDING:
-            self._handle_recording_tick(snap)
+            sess = self.active_session
+            active_snap = (
+                wemeet_snap
+                if (sess is None or sess.platform == "wemeet")
+                else self._inspect_platform(sess.platform)
+            )
+            self._handle_recording_tick(active_snap)
 
-        return snap
+        return wemeet_snap
 
     def _handle_recording_tick(self, snap: WeMeetSnapshot) -> None:
         with self._lock:
@@ -706,11 +862,14 @@ class RecordingOrchestrator(QObject):
             return
 
         # 3. Auto-dismiss official "meeting is being recorded" popup every ~3 ticks
-        if self.settings.auto_dismiss_recording_popup and snap.windows:
+        if self.settings.auto_dismiss_recording_popup and (
+            snap.windows or session.platform == "google_meet"
+        ):
             self._popup_check_counter += 1
             if self._popup_check_counter % 3 == 0:
-                if self.wemeet.dismiss_recording_notice_popup(snap.windows):
-                    self._log("已自动关闭腾讯会议官方“正在录制”提示弹框，防止遮挡画面。")
+                if self._dismiss_platform_popup(session.platform, snap.windows):
+                    plat_label = PLATFORM_LABELS.get(session.platform, session.platform)
+                    self._log(f"已自动关闭 {plat_label} 官方录制提示弹框，防止遮挡画面。")
 
         # 4. Unified meeting-end detection & dynamic window rebind (applies to ALL modes)
         # 4a. Explicit "meeting ended / removed" dialog -> stop promptly

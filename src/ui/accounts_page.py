@@ -169,6 +169,31 @@ class AccountsPage(QWidget):
         s_layout.addWidget(self.verify_btn)
         root.addWidget(status_card)
 
+        # Multi-Platform Persistent Login Card (Google Meet & Zoom)
+        multi_card = QFrame()
+        multi_card.setObjectName("Card")
+        m_layout = QHBoxLayout(multi_card)
+        m_layout.setContentsMargins(16, 12, 16, 12)
+
+        m_left = QVBoxLayout()
+        m_title = QLabel("Google Meet（独立浏览器持久化登录） & Zoom 桌面端")
+        m_title.setObjectName("SectionTitle")
+        m_desc = QLabel(
+            "Google Meet 使用独立的 Edge/Chrome 应用窗口及专属用户目录，与日常浏览器完全隔离（0 串音）；"
+            "首次登录一次 Google 账号即永久复用。Zoom 直接复用本机 Zoom 客户端登录态。"
+        )
+        m_desc.setWordWrap(True)
+        m_desc.setObjectName("MutedLabel")
+        m_left.addWidget(m_title)
+        m_left.addWidget(m_desc)
+        m_layout.addLayout(m_left, 1)
+
+        g_login_btn = QPushButton("打开 Google 登录窗口")
+        g_login_btn.setObjectName("GhostButton")
+        g_login_btn.clicked.connect(self._on_open_google_login)
+        m_layout.addWidget(g_login_btn)
+        root.addWidget(multi_card)
+
         # Accounts Table Card
         acc_card = QFrame()
         acc_card.setObjectName("Card")
@@ -257,6 +282,17 @@ class AccountsPage(QWidget):
             ops_layout.addWidget(del_btn)
             self.table.setCellWidget(row, 5, ops)
             self.table.setRowHeight(row, 44)
+
+    def _on_open_google_login(self) -> None:
+        try:
+            self.orchestrator.open_google_meet_login()
+            QMessageBox.information(
+                self,
+                "已打开 Google Meet 独立登录窗口",
+                "请在弹出的独立浏览器窗口中登录一次你的 Google 账号，登录完成后即可关闭窗口，后续所有 Google Meet 任务会自动复用该登录态。",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "打开浏览器失败", str(exc))
 
     def _open_qr_dialog(self) -> None:
         from src.ui.qr_login_dialog import QRLoginDialog

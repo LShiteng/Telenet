@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.orchestrator import RecordingOrchestrator
+from src.platforms import PLATFORM_LABELS
+from src.platforms.parser import parse_meeting_input
 from src.storage.database import Account, Database, MeetingTask
 
 WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -50,9 +52,16 @@ class CreateTaskDialog(QDialog):
         self.title_edit.setPlaceholderText("例如：每周技术例会")
         form.addRow("会议主题：", self.title_edit)
 
+        self.platform_combo = QComboBox()
+        self.platform_combo.addItem("自动识别（粘贴链接或会议号）", "auto")
+        self.platform_combo.addItem("腾讯会议", "wemeet")
+        self.platform_combo.addItem("Zoom（桌面客户端）", "zoom")
+        self.platform_combo.addItem("Google Meet（独立网页窗口）", "google_meet")
+        form.addRow("会议平台：", self.platform_combo)
+
         self.code_edit = QLineEdit()
-        self.code_edit.setPlaceholderText("9-11 位数字会议号（可含空格或横杠）")
-        form.addRow("腾讯会议号 *：", self.code_edit)
+        self.code_edit.setPlaceholderText("腾讯会议号 / Zoom 链接或会议号 / meet.google.com/xxx-xxxx-xxx")
+        form.addRow("会议号 / 链接 *：", self.code_edit)
 
         self.pwd_edit = QLineEdit()
         self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -117,9 +126,14 @@ class CreateTaskDialog(QDialog):
         self.datetime_edit.setDisplayFormat("HH:mm" if is_weekly else "yyyy-MM-dd HH:mm:ss")
 
     def _validate_and_accept(self) -> None:
-        digits = "".join(c for c in self.code_edit.text() if c.isdigit())
-        if len(digits) < 6:
-            QMessageBox.warning(self, "输入无效", "请输入有效的腾讯会议号（至少 6 位数字）。")
+        raw = self.code_edit.text().strip()
+        parsed = parse_meeting_input(
+            raw,
+            explicit_platform=str(self.platform_combo.currentData()),
+            explicit_password=self.pwd_edit.text().strip(),
+        )
+        if not parsed.meeting_code and not parsed.meeting_url:
+            QMessageBox.warning(self, "输入无效", "请输入有效的腾讯会议号、Zoom 链接/会议号或 Google Meet 链接。")
             return
         self.accept()
 
@@ -130,10 +144,17 @@ class CreateTaskDialog(QDialog):
             if trigger_type == "weekly"
             else self.datetime_edit.dateTime().toString("yyyy-MM-dd HH:mm:ss")
         )
+        parsed = parse_meeting_input(
+            self.code_edit.text().strip(),
+            explicit_platform=str(self.platform_combo.currentData()),
+            explicit_password=self.pwd_edit.text().strip(),
+        )
         return {
             "title": self.title_edit.text().strip(),
-            "meeting_code": self.code_edit.text().strip(),
-            "meeting_password": self.pwd_edit.text().strip(),
+            "meeting_code": parsed.meeting_code,
+            "meeting_password": parsed.meeting_password,
+            "platform": parsed.platform,
+            "meeting_url": parsed.meeting_url,
             "account_id": self.account_combo.currentData(),
             "trigger_type": trigger_type,
             "start_time": start_str,
@@ -159,7 +180,7 @@ class TasksPage(QWidget):
         root = QVBoxLayout(self)
         root.setSpacing(14)
 
-        title = QLabel("会议任务与一键自动入会录屏")
+        title = QLabel("多平台会议任务与一键自动入会录屏")
         title.setObjectName("PageTitle")
         root.addWidget(title)
 
@@ -169,22 +190,30 @@ class TasksPage(QWidget):
         quick_layout = QVBoxLayout(quick_card)
         quick_layout.setContentsMargins(16, 14, 16, 14)
 
-        q_head = QLabel("立即入会并自动录屏")
+        q_head = QLabel("立即入会并自动录屏（支持腾讯会议 / Zoom / Google Meet 链接自动识别）")
         q_head.setObjectName("SectionTitle")
         quick_layout.addWidget(q_head)
 
         row1 = QHBoxLayout()
+        self.quick_platform = QComboBox()
+        self.quick_platform.addItem("自动识别平台", "auto")
+        self.quick_platform.addItem("腾讯会议", "wemeet")
+        self.quick_platform.addItem("Zoom", "zoom")
+        self.quick_platform.addItem("Google Meet", "google_meet")
+        self.quick_platform.setMinimumWidth(125)
+
         self.quick_code = QLineEdit()
-        self.quick_code.setPlaceholderText("输入腾讯会议号（必填）")
+        self.quick_code.setPlaceholderText("粘贴会议号 / Zoom 链接 / meet.google.com/xxx-xxxx-xxx")
         self.quick_pwd = QLineEdit()
         self.quick_pwd.setEchoMode(QLineEdit.EchoMode.Password)
-        self.quick_pwd.setPlaceholderText("入会密码（可选）")
+        self.quick_pwd.setPlaceholderText("密码（可选）")
         self.quick_title = QLineEdit()
         self.quick_title.setPlaceholderText("录屏文件名备注（可选）")
         self.quick_account = QComboBox()
-        self.quick_account.setMinimumWidth(160)
+        self.quick_account.setMinimumWidth(150)
 
-        row1.addWidget(self.quick_code, 2)
+        row1.addWidget(self.quick_platform)
+        row1.addWidget(self.quick_code, 3)
         row1.addWidget(self.quick_pwd, 1)
         row1.addWidget(self.quick_title, 2)
         row1.addWidget(self.quick_account, 1)
@@ -266,8 +295,9 @@ class TasksPage(QWidget):
         tasks = self.db.list_tasks(include_finished=True)
         self.table.setRowCount(len(tasks))
         for row, task in enumerate(tasks):
-            self.table.setItem(row, 0, QTableWidgetItem(task.title))
-            self.table.setItem(row, 1, QTableWidgetItem(task.meeting_code))
+            plat_tag = PLATFORM_LABELS.get(task.platform, task.platform)
+            self.table.setItem(row, 0, QTableWidgetItem(f"[{plat_tag}] {task.title}"))
+            self.table.setItem(row, 1, QTableWidgetItem(task.meeting_code or task.meeting_url))
             trig = (
                 f"每周{WEEKDAYS[task.weekday]}"
                 if task.trigger_type == "weekly" and task.weekday is not None
@@ -298,14 +328,24 @@ class TasksPage(QWidget):
             self.table.setRowHeight(row, 44)
 
     def _on_quick_join(self) -> None:
-        code = "".join(c for c in self.quick_code.text() if c.isdigit())
-        if len(code) < 6:
-            QMessageBox.warning(self, "会议号无效", "请输入有效的腾讯会议号。")
+        raw = self.quick_code.text().strip()
+        if not raw:
+            QMessageBox.warning(self, "输入为空", "请输入腾讯会议号、Zoom 链接/会议号或 Google Meet 链接。")
+            return
+        parsed = parse_meeting_input(
+            raw,
+            explicit_platform=str(self.quick_platform.currentData()),
+            explicit_password=self.quick_pwd.text().strip(),
+        )
+        if not parsed.meeting_code and not parsed.meeting_url:
+            QMessageBox.warning(self, "会议信息无效", "未能解析出有效的会议号或会议链接。")
             return
         self.orchestrator.trigger_immediate_join(
-            title=self.quick_title.text().strip() or f"会议_{code}",
-            meeting_code=code,
-            meeting_password=self.quick_pwd.text().strip(),
+            title=self.quick_title.text().strip(),
+            meeting_code=parsed.meeting_code,
+            meeting_password=parsed.meeting_password,
+            platform=parsed.platform,
+            meeting_url=parsed.meeting_url,
             account_id=self.quick_account.currentData(),
             max_duration_minutes=self.quick_duration.value(),
             mute_mic=self.quick_mute.isChecked(),

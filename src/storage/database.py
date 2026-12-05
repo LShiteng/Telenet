@@ -38,6 +38,8 @@ class MeetingTask:
     title: str
     meeting_code: str
     meeting_password_enc: str = ""
+    platform: str = "wemeet"  # "wemeet" | "zoom" | "google_meet"
+    meeting_url: str = ""
     account_id: int | None = None
     trigger_type: str = "once"  # "once" | "weekly" | "immediate"
     start_time: str = ""  # "YYYY-MM-DD HH:MM:SS"
@@ -60,8 +62,9 @@ class RecordingRecord:
     task_id: int | None
     title: str
     meeting_code: str
-    trigger_source: str  # "scheduled" | "immediate" | "auto_watch" | "test"
+    trigger_source: str  # "scheduled" | "immediate" | "auto_watch" | "manual" | "test"
     started_at: str
+    platform: str = "wemeet"
     ended_at: str = ""
     duration_seconds: float = 0.0
     file_size_bytes: int = 0
@@ -140,6 +143,16 @@ class Database:
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Backwards-compatible migrations for multi-platform columns
+            self._ensure_column(conn, "meeting_tasks", "platform", "TEXT NOT NULL DEFAULT 'wemeet'")
+            self._ensure_column(conn, "meeting_tasks", "meeting_url", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "recordings", "platform", "TEXT NOT NULL DEFAULT 'wemeet'")
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+        cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
     # ---------------- Accounts ----------------
 
@@ -294,6 +307,8 @@ class Database:
         title: str,
         meeting_code: str,
         meeting_password: str = "",
+        platform: str = "wemeet",
+        meeting_url: str = "",
         account_id: int | None = None,
         trigger_type: str = "once",
         start_time: str = "",
@@ -303,23 +318,29 @@ class Database:
         disable_camera: bool = True,
         auto_leave_on_end: bool = True,
     ) -> MeetingTask:
-        clean_code = "".join(ch for ch in meeting_code if ch.isdigit())
+        clean_code = (
+            "".join(ch for ch in meeting_code if ch.isdigit())
+            if platform in ("wemeet", "zoom")
+            else meeting_code.strip()
+        )
         pwd_enc = encrypt_secret(meeting_password) if meeting_password else ""
         now = utc_now_iso()
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO meeting_tasks (
-                    title, meeting_code, meeting_password_enc, account_id,
-                    trigger_type, start_time, weekday, max_duration_minutes,
+                    title, meeting_code, meeting_password_enc, platform, meeting_url,
+                    account_id, trigger_type, start_time, weekday, max_duration_minutes,
                     mute_mic, disable_camera, auto_leave_on_end, status,
                     last_error, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)
                 """,
                 (
                     title.strip() or f"会议_{clean_code}",
                     clean_code,
                     pwd_enc,
+                    platform,
+                    meeting_url.strip(),
                     account_id,
                     trigger_type,
                     start_time,
@@ -358,6 +379,7 @@ class Database:
         title: str,
         meeting_code: str,
         trigger_source: str,
+        platform: str = "wemeet",
         raw_mkv_path: str = "",
     ) -> RecordingRecord:
         now = utc_now_iso()
@@ -365,11 +387,11 @@ class Database:
             cur = conn.execute(
                 """
                 INSERT INTO recordings (
-                    task_id, title, meeting_code, trigger_source,
+                    task_id, title, meeting_code, trigger_source, platform,
                     started_at, raw_mkv_path, status
-                ) VALUES (?, ?, ?, ?, ?, ?, 'recording')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'recording')
                 """,
-                (task_id, title, meeting_code, trigger_source, now, raw_mkv_path),
+                (task_id, title, meeting_code, trigger_source, platform, now, raw_mkv_path),
             )
             row = conn.execute(
                 "SELECT * FROM recordings WHERE id = ?", (cur.lastrowid,)
@@ -436,11 +458,14 @@ class Database:
 
     @staticmethod
     def _row_to_task(row: sqlite3.Row) -> MeetingTask:
+        keys = row.keys()
         return MeetingTask(
             id=row["id"],
             title=row["title"],
             meeting_code=row["meeting_code"],
             meeting_password_enc=row["meeting_password_enc"],
+            platform=row["platform"] if "platform" in keys else "wemeet",
+            meeting_url=row["meeting_url"] if "meeting_url" in keys else "",
             account_id=row["account_id"],
             trigger_type=row["trigger_type"],
             start_time=row["start_time"],
@@ -456,12 +481,14 @@ class Database:
 
     @staticmethod
     def _row_to_recording(row: sqlite3.Row) -> RecordingRecord:
+        keys = row.keys()
         return RecordingRecord(
             id=row["id"],
             task_id=row["task_id"],
             title=row["title"],
             meeting_code=row["meeting_code"],
             trigger_source=row["trigger_source"],
+            platform=row["platform"] if "platform" in keys else "wemeet",
             started_at=row["started_at"],
             ended_at=row["ended_at"],
             duration_seconds=float(row["duration_seconds"]),
