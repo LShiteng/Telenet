@@ -27,6 +27,10 @@ from src.wemeet.detector import (
     WeMeetSnapshot,
     WindowInfo,
 )
+from src.wemeet.window_ops import (
+    apply_non_intrusive_placement,
+    get_foreground_hwnd,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -358,6 +362,7 @@ class RecordingOrchestrator(QObject):
         if self.settings.prevent_sleep_while_recording:
             self.power_guard.acquire()
 
+        previous_fg_hwnd = get_foreground_hwnd()
         account = (
             self.db.get_account(task.account_id)
             if task.account_id is not None
@@ -415,6 +420,13 @@ class RecordingOrchestrator(QObject):
                 else None,
                 auto_leave_on_end=task.auto_leave_on_end,
             )
+            if snap.meeting_window and self.settings.non_intrusive_mode != "none":
+                placement_msg = apply_non_intrusive_placement(
+                    snap.meeting_window.hwnd,
+                    mode=self.settings.non_intrusive_mode,
+                    previous_foreground_hwnd=previous_fg_hwnd,
+                )
+                self._log(f"[无感防打扰] {placement_msg}")
         except Exception as exc:
             err_msg = str(exc)
             self._log(f"任务「{task.title}」执行失败: {err_msg}")

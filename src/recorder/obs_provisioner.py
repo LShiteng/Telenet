@@ -9,6 +9,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.core.bootstrap import detect_gpu_encoder, get_obs_config_dir_for_exe
 from src.storage.config import AppSettings
 
 logger = logging.getLogger(__name__)
@@ -32,8 +33,14 @@ def get_default_obs_appdata() -> Path:
 class OBSProvisioner:
     """Prepares an isolated OBS Profile, Scene Collection, and WebSocket config."""
 
-    def __init__(self, obs_appdata: Path | None = None) -> None:
-        self.obs_appdata = obs_appdata or get_default_obs_appdata()
+    def __init__(
+        self, obs_appdata: Path | None = None, obs_exe: str = ""
+    ) -> None:
+        if obs_appdata is not None:
+            self.obs_appdata = obs_appdata
+        else:
+            portable_cfg = get_obs_config_dir_for_exe(obs_exe)
+            self.obs_appdata = portable_cfg or get_default_obs_appdata()
 
     def is_websocket_enabled(self) -> bool:
         ws_cfg = self.obs_appdata / "plugin_config" / "obs-websocket" / "config.json"
@@ -88,7 +95,20 @@ class OBSProvisioner:
         profile_ini_path = profile_dir / "basic.ini"
         output_dir = str(settings.ensure_output_dir()).replace("\\", "/")
 
-        rec_encoder = "jim_nvenc" if settings.prefer_nvenc else "obs_x264"
+        if settings.obs_encoder and settings.obs_encoder != "auto":
+            rec_encoder = settings.obs_encoder
+        elif settings.prefer_nvenc:
+            rec_encoder = detect_gpu_encoder().recommended_obs_encoder
+        else:
+            rec_encoder = "obs_x264"
+
+        simple_enc_map = {
+            "jim_nvenc": "nvenc",
+            "obs_qsv11": "qsv",
+            "h264_texture_amf": "amd",
+            "obs_x264": "x264",
+        }
+        simple_encoder = simple_enc_map.get(rec_encoder, "x264")
         basic_ini_content = "\n".join(
             [
                 "[General]",
@@ -123,21 +143,35 @@ class OBSProvisioner:
                 f"FilePath={output_dir}",
                 "RecFormat2=mkv",
                 "RecQuality=Small",
-                "RecEncoder=nvenc" if settings.prefer_nvenc else "RecEncoder=x264",
+                f"RecEncoder={simple_encoder}",
                 "",
             ]
         )
         profile_ini_path.write_text(basic_ini_content, encoding="utf-8")
 
-        # Encoder tuning file for NVENC / x264 CQP
+        # Encoder tuning file for NVENC / QSV / AMF / x264
         rec_enc_json = profile_dir / "recordEncoder.json"
-        if settings.prefer_nvenc:
+        if rec_encoder == "jim_nvenc":
             enc_cfg = {
                 "rate_control": "CQP",
                 "cqp": int(settings.video_cqp),
                 "preset2": "p4",
                 "profile": "high",
                 "multipass": "qres",
+            }
+        elif rec_encoder == "obs_qsv11":
+            enc_cfg = {
+                "rate_control": "ICQ",
+                "icq_quality": int(settings.video_cqp),
+                "target_usage": "TU4",
+                "profile": "high",
+            }
+        elif rec_encoder == "h264_texture_amf":
+            enc_cfg = {
+                "rate_control": "CQP",
+                "cqp": int(settings.video_cqp),
+                "preset": "balanced",
+                "profile": "high",
             }
         else:
             enc_cfg = {

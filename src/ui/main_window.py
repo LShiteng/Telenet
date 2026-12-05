@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.core.bootstrap import inspect_bootstrap_status
 from src.core.orchestrator import RecorderState, RecordingOrchestrator
 from src.storage.database import Database
 from src.ui.accounts_page import AccountsPage
@@ -143,6 +144,33 @@ class MainWindow(QMainWindow):
         tb_layout.addWidget(self.stop_btn)
 
         right_v.addWidget(top_bar)
+
+        # Out-of-the-box missing runtime banner (auto-hidden when environment is ready)
+        boot_status = inspect_bootstrap_status(self.orchestrator.settings)
+        if not boot_status.all_ready:
+            banner = QFrame()
+            banner.setStyleSheet(
+                "background-color: #451a03; border-bottom: 1px solid #d97706;"
+            )
+            b_layout = QHBoxLayout(banner)
+            b_layout.setContentsMargins(16, 6, 16, 6)
+            missing = []
+            if not boot_status.obs_ready:
+                missing.append("OBS Studio")
+            if not boot_status.ffmpeg_ready:
+                missing.append("FFmpeg")
+            if not boot_status.wemeet_ready:
+                missing.append("腾讯会议")
+            msg = QLabel(
+                f"⚠️ 开箱检测发现本机缺少：{'、'.join(missing)}。点击右侧按钮可一键自动部署绿色免安装运行环境。"
+            )
+            msg.setStyleSheet("color: #fde68a; background: transparent;")
+            go_btn = QPushButton("前往一键开箱补齐")
+            go_btn.setObjectName("PrimaryButton")
+            go_btn.clicked.connect(lambda: self._switch_page(4))
+            b_layout.addWidget(msg, 1)
+            b_layout.addWidget(go_btn)
+            right_v.addWidget(banner)
 
         # Pages
         self.stack = QStackedWidget()

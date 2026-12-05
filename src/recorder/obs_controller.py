@@ -11,6 +11,7 @@ from pathlib import Path
 
 import obsws_python as obs
 
+from src.core.bootstrap import is_portable_obs_path
 from src.recorder.obs_provisioner import OBSProvisioner
 from src.storage.config import AppSettings
 from src.wemeet.detector import WindowInfo
@@ -31,7 +32,7 @@ class OBSController:
         provisioner: OBSProvisioner | None = None,
     ) -> None:
         self.settings = settings
-        self.provisioner = provisioner or OBSProvisioner()
+        self.provisioner = provisioner or OBSProvisioner(obs_exe=settings.obs_exe)
         self._client: obs.ReqClient | None = None
         self._obs_proc: subprocess.Popen | None = None
         self._last_video_selector: str = ""
@@ -39,6 +40,7 @@ class OBSController:
 
     def update_settings(self, settings: AppSettings) -> None:
         self.settings = settings
+        self.provisioner = OBSProvisioner(obs_exe=settings.obs_exe)
 
     def is_connected(self) -> bool:
         if self._client is None:
@@ -101,22 +103,26 @@ class OBSController:
             self.provisioner.provision(self.settings)
 
         password = self.settings.ensure_obs_password()
-        cmd = [
-            str(obs_exe),
-            "--multi",
-            "--minimize-to-tray",
-            "--disable-updater",
-            "--profile",
-            self.settings.obs_profile_name,
-            "--collection",
-            self.settings.obs_collection_name,
-            "--scene",
-            self.settings.obs_scene_name,
-            "--websocket_port",
-            str(self.settings.obs_ws_port),
-            "--websocket_password",
-            password,
-        ]
+        cmd = [str(obs_exe)]
+        if is_portable_obs_path(str(obs_exe)):
+            cmd.append("--portable")
+        cmd.extend(
+            [
+                "--multi",
+                "--minimize-to-tray",
+                "--disable-updater",
+                "--profile",
+                self.settings.obs_profile_name,
+                "--collection",
+                self.settings.obs_collection_name,
+                "--scene",
+                self.settings.obs_scene_name,
+                "--websocket_port",
+                str(self.settings.obs_ws_port),
+                "--websocket_password",
+                password,
+            ]
+        )
         logger.info("Launching OBS Studio on dedicated WS port %s", self.settings.obs_ws_port)
         self._obs_proc = subprocess.Popen(cmd, cwd=str(obs_exe.parent))
 

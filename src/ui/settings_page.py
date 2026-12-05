@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import webbrowser
 from dataclasses import replace
 
 from PySide6.QtCore import QObject, Qt, Signal
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -24,12 +26,24 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.core.bootstrap import (
+    WEMEET_DOWNLOAD_URL,
+    inspect_bootstrap_status,
+    install_portable_ffmpeg,
+    install_portable_obs,
+)
 from src.core.orchestrator import RecordingOrchestrator
 from src.recorder.obs_provisioner import OBSProvisioner
 
 
 class _TestRecordBridge(QObject):
     finished = Signal(bytes, str)
+    failed = Signal(str)
+
+
+class _BootstrapBridge(QObject):
+    progress = Signal(str, int)
+    finished = Signal(str)
     failed = Signal(str)
 
 
@@ -42,6 +56,10 @@ class SettingsPage(QWidget):
         self._test_bridge = _TestRecordBridge()
         self._test_bridge.finished.connect(self._on_test_finished)
         self._test_bridge.failed.connect(self._on_test_failed)
+        self._boot_bridge = _BootstrapBridge()
+        self._boot_bridge.progress.connect(self._on_bootstrap_progress)
+        self._boot_bridge.finished.connect(self._on_bootstrap_finished)
+        self._boot_bridge.failed.connect(self._on_bootstrap_failed)
         self._build_ui()
         self.load_from_settings()
         self.refresh_diagnostics()
@@ -94,8 +112,19 @@ class SettingsPage(QWidget):
         self.mic_cb = QCheckBox("同时录制本机默认麦克风声音（默认仅录腾讯会议进程声音）")
         form.addRow("音频采集：", self.mic_cb)
 
-        self.nvenc_cb = QCheckBox("使用 NVIDIA RTX 硬件编码（NVENC，极低 CPU 占用）")
-        form.addRow("硬件加速：", self.nvenc_cb)
+        self.encoder_combo = QComboBox()
+        self.encoder_combo.addItem("自动探测显卡最优编码（推荐：NVENC/QSV/AMF/x264）", "auto")
+        self.encoder_combo.addItem("NVIDIA NVENC 硬件编码", "jim_nvenc")
+        self.encoder_combo.addItem("Intel QuickSync (QSV) 硬件编码", "obs_qsv11")
+        self.encoder_combo.addItem("AMD AMF 硬件编码", "h264_texture_amf")
+        self.encoder_combo.addItem("CPU x264 软件编码（通用兼容）", "obs_x264")
+        form.addRow("视频编码器：", self.encoder_combo)
+
+        self.non_intrusive_combo = QComboBox()
+        self.non_intrusive_combo.addItem("入会后自动置底并还回原工作焦点（推荐，不打扰办公）", "send_to_back")
+        self.non_intrusive_combo.addItem("自动移至扩展副屏 / 虚拟副屏录屏（无副屏自动置底）", "secondary_monitor")
+        self.non_intrusive_combo.addItem("不调整腾讯会议窗口位置", "none")
+        form.addRow("无感防打扰：", self.non_intrusive_combo)
 
         self.cqp_spin = QSpinBox()
         self.cqp_spin.setRange(16, 30)
@@ -166,16 +195,31 @@ class SettingsPage(QWidget):
         r_layout.addWidget(self.diag_label)
 
         btn_row = QHBoxLayout()
-        self.provision_btn = QPushButton("一键初始化 OBS 隔离环境")
-        self.provision_btn.setObjectName("PrimaryButton")
+        self.bootstrap_btn = QPushButton("一键开箱补齐环境 (便携 OBS/FFmpeg)")
+        self.bootstrap_btn.setObjectName("PrimaryButton")
+        self.bootstrap_btn.clicked.connect(self._on_auto_bootstrap)
+
+        self.provision_btn = QPushButton("初始化 OBS 隔离配置")
         self.provision_btn.clicked.connect(self._on_provision_obs)
 
         refresh_diag_btn = QPushButton("刷新体检")
         refresh_diag_btn.clicked.connect(self.refresh_diagnostics)
 
+        btn_row.addWidget(self.bootstrap_btn)
         btn_row.addWidget(self.provision_btn)
         btn_row.addWidget(refresh_diag_btn)
         r_layout.addLayout(btn_row)
+
+        self.boot_progress = QProgressBar()
+        self.boot_progress.setRange(0, 100)
+        self.boot_progress.setVisible(False)
+        r_layout.addWidget(self.boot_progress)
+
+        self.boot_status_label = QLabel("")
+        self.boot_status_label.setObjectName("MutedLabel")
+        self.boot_status_label.setWordWrap(True)
+        self.boot_status_label.setVisible(False)
+        r_layout.addWidget(self.boot_status_label)
 
         self.test_btn = QPushButton("执行 5 秒测试录屏与画面预览")
         self.test_btn.clicked.connect(self._on_test_record)
@@ -205,7 +249,12 @@ class SettingsPage(QWidget):
         if idx >= 0:
             self.capture_combo.setCurrentIndex(idx)
         self.mic_cb.setChecked(s.record_microphone)
-        self.nvenc_cb.setChecked(s.prefer_nvenc)
+        enc_idx = self.encoder_combo.findData(s.obs_encoder)
+        if enc_idx >= 0:
+            self.encoder_combo.setCurrentIndex(enc_idx)
+        ni_idx = self.non_intrusive_combo.findData(s.non_intrusive_mode)
+        if ni_idx >= 0:
+            self.non_intrusive_combo.setCurrentIndex(ni_idx)
         self.cqp_spin.setValue(s.video_cqp)
         self.pre_join_spin.setValue(s.pre_join_seconds)
         self.grace_spin.setValue(s.end_grace_seconds)
@@ -232,7 +281,9 @@ class SettingsPage(QWidget):
             auto_watch_enabled=self.auto_watch_cb.isChecked(),
             capture_mode=str(self.capture_combo.currentData()),
             record_microphone=self.mic_cb.isChecked(),
-            prefer_nvenc=self.nvenc_cb.isChecked(),
+            obs_encoder=str(self.encoder_combo.currentData()),
+            prefer_nvenc=str(self.encoder_combo.currentData()) in ("auto", "jim_nvenc"),
+            non_intrusive_mode=str(self.non_intrusive_combo.currentData()),
             video_cqp=self.cqp_spin.value(),
             pre_join_seconds=self.pre_join_spin.value(),
             end_grace_seconds=self.grace_spin.value(),
@@ -251,7 +302,9 @@ class SettingsPage(QWidget):
 
     def _on_provision_obs(self) -> None:
         try:
-            res = OBSProvisioner().provision(self.orchestrator.settings)
+            res = OBSProvisioner(obs_exe=self.orchestrator.settings.obs_exe).provision(
+                self.orchestrator.settings
+            )
             self.refresh_diagnostics()
             QMessageBox.information(
                 self,
@@ -261,9 +314,89 @@ class SettingsPage(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "初始化失败", str(exc))
 
+    def _on_auto_bootstrap(self) -> None:
+        self.bootstrap_btn.setEnabled(False)
+        self.boot_progress.setVisible(True)
+        self.boot_progress.setValue(0)
+        self.boot_status_label.setVisible(True)
+        self.boot_status_label.setText("正在执行开箱环境检测...")
+
+        def _worker() -> None:
+            try:
+                cur = self.orchestrator.settings
+                status = inspect_bootstrap_status(cur)
+                notes: list[str] = [f"显卡编码自适应：{status.gpu.label}"]
+                new_obs = cur.obs_exe
+                new_ff = cur.ffmpeg_exe
+                new_fp = cur.ffprobe_exe
+
+                if not status.ffmpeg_ready:
+                    new_ff, new_fp = install_portable_ffmpeg(
+                        on_progress=lambda msg, pct: self._boot_bridge.progress.emit(msg, pct)
+                    )
+                    notes.append(f"已自动部署绿色便携 FFmpeg：{new_ff}")
+                else:
+                    new_ff = status.ffmpeg_path
+                    notes.append(f"FFmpeg 已就绪：{new_ff}")
+
+                if not status.obs_ready:
+                    new_obs = install_portable_obs(
+                        on_progress=lambda msg, pct: self._boot_bridge.progress.emit(msg, pct)
+                    )
+                    notes.append(f"已自动部署绿色便携 OBS Studio：{new_obs}")
+                else:
+                    new_obs = status.obs_path
+                    mode_tag = "便携绿色版" if status.obs_is_portable else "本机安装版"
+                    notes.append(f"OBS Studio（{mode_tag}）已就绪：{new_obs}")
+
+                updated = replace(
+                    cur,
+                    obs_exe=new_obs,
+                    ffmpeg_exe=new_ff,
+                    ffprobe_exe=new_fp or cur.ffprobe_exe,
+                )
+                self.orchestrator.apply_settings(updated)
+                OBSProvisioner(obs_exe=new_obs).provision(updated)
+                notes.append("已完成独立 OBS 隔离配置与 WebSocket 自动初始化。")
+
+                if not status.wemeet_ready:
+                    notes.append("⚠️ 本机尚未安装腾讯会议客户端，点击确定后将为你打开官方下载页。")
+
+                self._boot_bridge.finished.emit("\n".join(notes))
+            except Exception as exc:
+                self._boot_bridge.failed.emit(str(exc))
+
+        threading.Thread(target=_worker, name="BootstrapWorker", daemon=True).start()
+
+    def _on_bootstrap_progress(self, msg: str, pct: int) -> None:
+        self.boot_status_label.setText(msg)
+        if pct < 0:
+            self.boot_progress.setRange(0, 0)
+        else:
+            self.boot_progress.setRange(0, 100)
+            self.boot_progress.setValue(min(100, pct))
+
+    def _on_bootstrap_finished(self, summary: str) -> None:
+        self.bootstrap_btn.setEnabled(True)
+        self.boot_progress.setRange(0, 100)
+        self.boot_progress.setValue(100)
+        self.boot_status_label.setText("✅ 开箱环境初始化完成！")
+        self.load_from_settings()
+        self.refresh_diagnostics()
+        QMessageBox.information(self, "开箱环境准备就绪", summary)
+        if not inspect_bootstrap_status(self.orchestrator.settings).wemeet_ready:
+            webbrowser.open(WEMEET_DOWNLOAD_URL)
+
+    def _on_bootstrap_failed(self, err: str) -> None:
+        self.bootstrap_btn.setEnabled(True)
+        self.boot_progress.setVisible(False)
+        self.boot_status_label.setText(f"❌ 自动补齐环境失败：{err}")
+        QMessageBox.warning(self, "自动补齐失败", err)
+
     def refresh_diagnostics(self) -> None:
         diag = self.orchestrator.obs.run_diagnostics()
-        lines = []
+        boot = inspect_bootstrap_status(self.orchestrator.settings)
+        lines = [f"🖥️ <b>自动识别显卡编码</b>：{boot.gpu.label} ({boot.gpu.recommended_obs_encoder})"]
         for name, (ok, detail) in diag.items():
             icon = "✅" if ok else "⚠️"
             lines.append(f"{icon} <b>{name}</b>：{detail}")

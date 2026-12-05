@@ -48,8 +48,9 @@ def detect_wemeet_exe() -> str:
 
 
 def detect_obs_exe() -> str:
-    """Locate local OBS Studio 64-bit executable."""
+    """Locate local or portable OBS Studio 64-bit executable."""
     candidates = [
+        str(PROJECT_ROOT / "runtime" / "obs-studio" / "bin" / "64bit" / "obs64.exe"),
         r"D:\PC\obs-studio\bin\64bit\obs64.exe",
         r"C:\Program Files\obs-studio\bin\64bit\obs64.exe",
         r"D:\Program Files\obs-studio\bin\64bit\obs64.exe",
@@ -85,10 +86,16 @@ def detect_obs_exe() -> str:
 
 
 def detect_ffmpeg_exe() -> str:
+    portable = PROJECT_ROOT / "runtime" / "ffmpeg" / "ffmpeg.exe"
+    if portable.is_file():
+        return str(portable)
     return shutil.which("ffmpeg") or ""
 
 
 def detect_ffprobe_exe() -> str:
+    portable = PROJECT_ROOT / "runtime" / "ffmpeg" / "ffprobe.exe"
+    if portable.is_file():
+        return str(portable)
     return shutil.which("ffprobe") or ""
 
 
@@ -122,12 +129,14 @@ class AppSettings:
     video_fps: int = 30
     video_cqp: int = 23
     prefer_nvenc: bool = True
+    obs_encoder: str = "auto"  # "auto" | "jim_nvenc" | "obs_qsv11" | "h264_texture_amf" | "obs_x264"
     keep_raw_mkv: bool = False
 
-    # UI / System
+    # UI / System / Non-intrusive recording
     minimize_to_tray_on_close: bool = True
     prevent_sleep_while_recording: bool = True
     auto_dismiss_recording_popup: bool = True
+    non_intrusive_mode: str = "send_to_back"  # "none" | "send_to_back" | "secondary_monitor"
 
     def ensure_obs_password(self) -> str:
         """Return plaintext OBS WebSocket password, generating and encrypting if absent."""
