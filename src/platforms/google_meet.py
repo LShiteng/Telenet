@@ -349,10 +349,12 @@ class GoogleMeetController:
             ]
         else:
             # Mode 2 (default): directly reuse user's existing Chrome/Edge profile & Google login!
+            # --force-renderer-accessibility exposes Join/Mute buttons reliably to Windows UIA.
             cmd = [
                 str(exe),
                 f"--app={url}",
                 "--new-window",
+                "--force-renderer-accessibility",
             ]
         logger.info(
             "Launching Google Meet (%s, mode=%s) -> %s",
@@ -398,19 +400,44 @@ class GoogleMeetController:
                 )
             else:
                 # Mode 2: reuse existing Chrome/Edge Google account.
-                # Try lightweight UIA click on "Join now / 立即加入" and lock onto the Meet window!
+                # Keep polling for the green-room "Join now / 立即加入" button as the page loads,
+                # click mute/cam + join, and confirm entry into the meeting room.
                 if snap.state == WeMeetClientState.IN_MEETING and snap.meeting_window:
+                    hwnd = snap.meeting_window.hwnd
+                    if self._uia_is_in_active_call(hwnd):
+                        return snap
                     if not join_clicked:
-                        join_clicked = self._try_uia_click_join(
-                            snap.meeting_window.hwnd,
-                            mute_mic=mute_mic,
-                            disable_camera=disable_camera,
+                        clicked = self._try_uia_click_join(
+                            hwnd,
+                            mute_mic=mute_mic and not media_configured,
+                            disable_camera=disable_camera and not media_configured,
                         )
-                        if join_clicked:
-                            time.sleep(1.5)
-                    return snap
+                        media_configured = True
+                        if clicked:
+                            join_clicked = True
+                            time.sleep(2.5)
+                            return self.detector.inspect()
+                    elif (deadline - time.monotonic()) < (join_timeout_seconds - 18.0):
+                        return snap
 
         return self.detector.inspect()
+
+    @staticmethod
+    def _uia_is_in_active_call(hwnd: int) -> bool:
+        """Check whether the Google Meet window already shows the in-call Leave button."""
+        try:
+            import uiautomation as auto
+
+            with auto.UIAutomationInitializerInThread():
+                root = auto.ControlFromHandle(hwnd)
+                if not root:
+                    return False
+                for lbl in ("Leave call", "退出通话", "离开通话"):
+                    if root.ButtonControl(SubName=lbl, searchDepth=8).Exists(0.06):
+                        return True
+        except Exception:
+            pass
+        return False
 
     def _try_uia_click_join(
         self, hwnd: int, *, mute_mic: bool, disable_camera: bool

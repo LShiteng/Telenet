@@ -159,6 +159,9 @@ class AppSettings:
     # Video / Audio capture options
     capture_mode: str = "wgc"  # "wgc" | "bitblt" | "monitor"
     record_microphone: bool = False
+    silent_record_mode: bool = False
+    silent_audio_device_id: str = ""
+    silent_audio_device_name: str = ""
     video_width: int = 1920
     video_height: int = 1080
     video_fps: int = 30

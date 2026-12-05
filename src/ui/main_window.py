@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -90,7 +91,7 @@ class MainWindow(QMainWindow):
         self.brand_label.setStyleSheet(
             "font-size: 16px; font-weight: 800; letter-spacing: 1px;"
         )
-        self.sub_label = QLabel("MULTI-PLATFORM · v0.5")
+        self.sub_label = QLabel("MULTI-PLATFORM · v0.5.1")
         self.sub_label.setStyleSheet(
             f"font-size: 10px; font-weight: 700; color: {self._theme.accent}; letter-spacing: 1.2px;"
         )
@@ -205,6 +206,15 @@ class MainWindow(QMainWindow):
         self.watch_toggle.toggled_changed.connect(self._on_watch_toggled)
         tb_layout.addWidget(self.watch_toggle)
 
+        self.silent_toggle = AnimatedSwitch(
+            "只录不放", checked=self.orchestrator.settings.silent_record_mode
+        )
+        self.silent_toggle.setToolTip(
+            "静默录屏：通过虚拟/闲置音频设备正常录制会议声音，但耳机不播放声音"
+        )
+        self.silent_toggle.toggled_changed.connect(self._on_silent_toggled)
+        tb_layout.addWidget(self.silent_toggle)
+
         self.wave_bar = LiveWaveBar()
         self.wave_bar.set_active(False)
         tb_layout.addWidget(self.wave_bar)
@@ -311,6 +321,7 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.settings_page.theme_changed.connect(self.apply_theme)
+        self.settings_page.silent_mode_changed.connect(self._on_silent_toggled)
         self.orchestrator.state_changed.connect(self._on_state_changed)
         self.orchestrator.wemeet_status_updated.connect(self._on_wemeet_status)
         self.orchestrator.recording_tick.connect(self._on_recording_tick)
@@ -339,6 +350,7 @@ class MainWindow(QMainWindow):
 
         self.orb.set_theme(t)
         self.watch_toggle.set_theme(t)
+        self.silent_toggle.set_theme(t)
         self.tray.set_theme(t)
         self.setWindowIcon(build_app_icon(recording=self._is_recording, theme=t))
 
@@ -461,6 +473,35 @@ class MainWindow(QMainWindow):
         self.tray.set_watch_checked(enabled)
         self.orchestrator.set_auto_watch_enabled(enabled)
         self.settings_page.auto_watch_cb.setChecked(enabled)
+
+    def _on_silent_toggled(self, enabled: bool) -> None:
+        if enabled and not self.orchestrator.settings.silent_audio_device_id:
+            self.silent_toggle.blockSignals(True)
+            self.silent_toggle.setChecked(False)
+            self.silent_toggle.blockSignals(False)
+            self.settings_page.silent_record_cb.blockSignals(True)
+            self.settings_page.silent_record_cb.setChecked(False)
+            self.settings_page.silent_record_cb.blockSignals(False)
+            QMessageBox.information(
+                self,
+                "请先选择静默音频输出设备",
+                "要实现“耳机听不到声音但 MP4 正常录音”，请先在设置页：\n"
+                "1. 点击“刷新音频设备”选择一个虚拟声卡（如 VB-Cable 的 CABLE Input）或未插线的闲置音频输出设备；\n"
+                "2. 保存设置，并将系统/会议软件的输出切换到该设备后再开启「只录不放」。",
+            )
+            self._switch_page(4)
+            return
+
+        if self.silent_toggle.isChecked() != enabled:
+            self.silent_toggle.blockSignals(True)
+            self.silent_toggle.setChecked(enabled)
+            self.silent_toggle.blockSignals(False)
+        if self.settings_page.silent_record_cb.isChecked() != enabled:
+            self.settings_page.silent_record_cb.blockSignals(True)
+            self.settings_page.silent_record_cb.setChecked(enabled)
+            self.settings_page.silent_record_cb.blockSignals(False)
+        self.orchestrator.settings.silent_record_mode = enabled
+        self.orchestrator.settings_manager.save(self.orchestrator.settings)
 
     def _on_accounts_updated(self) -> None:
         self._refresh_session_badge()

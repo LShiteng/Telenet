@@ -48,8 +48,13 @@ class _BootstrapBridge(QObject):
     failed = Signal(str)
 
 
+class _AudioProbeBridge(QObject):
+    loaded = Signal(list)
+
+
 class SettingsPage(QWidget):
     theme_changed = Signal(str)
+    silent_mode_changed = Signal(bool)
 
     def __init__(
         self, orchestrator: RecordingOrchestrator, parent: QWidget | None = None
@@ -63,6 +68,8 @@ class SettingsPage(QWidget):
         self._boot_bridge.progress.connect(self._on_bootstrap_progress)
         self._boot_bridge.finished.connect(self._on_bootstrap_finished)
         self._boot_bridge.failed.connect(self._on_bootstrap_failed)
+        self._audio_bridge = _AudioProbeBridge()
+        self._audio_bridge.loaded.connect(self._on_audio_devices_loaded)
         self._build_ui()
         self.load_from_settings()
         self.refresh_diagnostics()
@@ -128,8 +135,30 @@ class SettingsPage(QWidget):
         self.capture_combo.addItem("显示器捕获（防黑屏回退方案）", "monitor")
         form.addRow("画面捕获模式：", self.capture_combo)
 
-        self.mic_cb = QCheckBox("同时录制本机默认麦克风声音（默认仅录腾讯会议进程声音）")
+        self.mic_cb = QCheckBox("同时录制本机默认麦克风声音（默认仅录会议软件进程声音）")
         form.addRow("音频采集：", self.mic_cb)
+
+        self.silent_record_cb = QCheckBox(
+            "只录不放（静默录屏：耳机不播放会议声，通过虚拟/闲置音频设备正常录进 MP4）"
+        )
+        self.silent_record_cb.toggled.connect(
+            lambda checked: self.silent_mode_changed.emit(checked)
+        )
+        form.addRow("静默模式：", self.silent_record_cb)
+
+        silent_dev_row = QHBoxLayout()
+        self.silent_device_combo = QComboBox()
+        self.silent_device_combo.setMinimumWidth(220)
+        self.refresh_audio_btn = QPushButton("刷新音频设备")
+        self.refresh_audio_btn.clicked.connect(self._refresh_audio_devices)
+        vb_cable_btn = QPushButton("下载免费 VB-Cable")
+        vb_cable_btn.clicked.connect(
+            lambda: webbrowser.open("https://vb-audio.com/Cable/")
+        )
+        silent_dev_row.addWidget(self.silent_device_combo, 1)
+        silent_dev_row.addWidget(self.refresh_audio_btn)
+        silent_dev_row.addWidget(vb_cable_btn)
+        form.addRow("静默输出设备：", silent_dev_row)
 
         self.encoder_combo = QComboBox()
         self.encoder_combo.addItem("自动探测显卡最优编码（推荐：NVENC/QSV/AMF/x264）", "auto")
@@ -288,6 +317,19 @@ class SettingsPage(QWidget):
         if idx >= 0:
             self.capture_combo.setCurrentIndex(idx)
         self.mic_cb.setChecked(s.record_microphone)
+        self.silent_record_cb.blockSignals(True)
+        self.silent_record_cb.setChecked(s.silent_record_mode)
+        self.silent_record_cb.blockSignals(False)
+        self.silent_device_combo.clear()
+        if s.silent_audio_device_id:
+            self.silent_device_combo.addItem(
+                s.silent_audio_device_name or s.silent_audio_device_id,
+                s.silent_audio_device_id,
+            )
+        else:
+            self.silent_device_combo.addItem(
+                "未选择（点右侧“刷新音频设备”选择虚拟/闲置设备）", ""
+            )
         enc_idx = self.encoder_combo.findData(s.obs_encoder)
         if enc_idx >= 0:
             self.encoder_combo.setCurrentIndex(enc_idx)
@@ -341,6 +383,11 @@ class SettingsPage(QWidget):
             watch_google_meet=self.watch_gmeet_cb.isChecked(),
             capture_mode=str(self.capture_combo.currentData()),
             record_microphone=self.mic_cb.isChecked(),
+            silent_record_mode=self.silent_record_cb.isChecked(),
+            silent_audio_device_id=str(self.silent_device_combo.currentData() or ""),
+            silent_audio_device_name=self.silent_device_combo.currentText()
+            if self.silent_device_combo.currentData()
+            else "",
             obs_encoder=str(self.encoder_combo.currentData()),
             prefer_nvenc=str(self.encoder_combo.currentData()) in ("auto", "jim_nvenc"),
             non_intrusive_mode=str(self.non_intrusive_combo.currentData()),
@@ -362,6 +409,37 @@ class SettingsPage(QWidget):
         self.orchestrator.apply_settings(updated)
         self.refresh_diagnostics()
         QMessageBox.information(self, "已保存", "设置已保存。如修改了编码/画质，建议重新点击“一键初始化 OBS 隔离环境”。")
+
+    def _refresh_audio_devices(self) -> None:
+        self.refresh_audio_btn.setEnabled(False)
+        self.refresh_audio_btn.setText("扫描中...")
+
+        def _worker() -> None:
+            devices = self.orchestrator.obs.list_audio_output_devices()
+            self._audio_bridge.loaded.emit(devices)
+
+        threading.Thread(target=_worker, name="AudioProbeWorker", daemon=True).start()
+
+    def _on_audio_devices_loaded(self, devices: list) -> None:
+        self.refresh_audio_btn.setEnabled(True)
+        self.refresh_audio_btn.setText("刷新音频设备")
+        prev_id = str(
+            self.silent_device_combo.currentData()
+            or self.orchestrator.settings.silent_audio_device_id
+            or ""
+        )
+        self.silent_device_combo.clear()
+        if not devices:
+            self.silent_device_combo.addItem(
+                "未获取到设备（请先初始化 OBS 环境后再试）", ""
+            )
+            return
+        for name, dev_id in devices:
+            self.silent_device_combo.addItem(name, dev_id)
+        if prev_id:
+            idx = self.silent_device_combo.findData(prev_id)
+            if idx >= 0:
+                self.silent_device_combo.setCurrentIndex(idx)
 
     def _on_provision_obs(self) -> None:
         try:

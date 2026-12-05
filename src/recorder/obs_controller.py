@@ -236,23 +236,38 @@ class OBSController:
             self._last_video_selector = selector_key
             self._last_video_kind = video_kind
 
-        # Application-isolated audio capture (only wemeetapp.exe audio!)
-        audio_selector = (
-            window.obs_window_selector()
-            if window is not None
-            else "腾讯会议:Qt5152QWindowIcon:wemeetapp.exe"
-        )
-        self._upsert_input(
-            client,
-            scene_name=scene_name,
-            input_name=APP_AUDIO_INPUT_NAME,
-            input_kind="wasapi_process_output_capture",
-            settings_dict={
-                "window": audio_selector,
-                "priority": 2,  # Match executable name (wemeetapp.exe)
-            },
-            existing_inputs=existing_inputs,
-        )
+        # Audio capture:
+        # - Silent record mode: capture from dedicated virtual/silent playback device (e.g. VB-Cable)
+        #   so user hears nothing on headphones while MP4 records full-volume meeting audio.
+        # - Standard mode: capture ONLY target meeting app process audio (zero system crosstalk).
+        if self.settings.silent_record_mode and self.settings.silent_audio_device_id:
+            self._upsert_input(
+                client,
+                scene_name=scene_name,
+                input_name=APP_AUDIO_INPUT_NAME,
+                input_kind="wasapi_output_capture",
+                settings_dict={
+                    "device_id": self.settings.silent_audio_device_id,
+                },
+                existing_inputs=existing_inputs,
+            )
+        else:
+            audio_selector = (
+                window.obs_window_selector()
+                if window is not None
+                else "腾讯会议:Qt5152QWindowIcon:wemeetapp.exe"
+            )
+            self._upsert_input(
+                client,
+                scene_name=scene_name,
+                input_name=APP_AUDIO_INPUT_NAME,
+                input_kind="wasapi_process_output_capture",
+                settings_dict={
+                    "window": audio_selector,
+                    "priority": 2,  # Match executable name (wemeetapp.exe / Zoom.exe / chrome.exe)
+                },
+                existing_inputs=existing_inputs,
+            )
 
         # Optional microphone input
         if self.settings.record_microphone:
@@ -326,6 +341,51 @@ class OBSController:
             return active, dur_ms / 1000.0
         except Exception:
             return False, 0.0
+
+    def list_audio_output_devices(self) -> list[tuple[str, str]]:
+        """Return list of (device_name, device_id) from OBS WASAPI output capture."""
+        try:
+            client = self.ensure_ready()
+            scene_name = self._ensure_scene(client)
+            existing = self._list_inputs(client)
+            probe_name = "_WeMeet_AudioProbe"
+            created = False
+            if probe_name not in existing:
+                client.create_input(
+                    sceneName=scene_name,
+                    inputName=probe_name,
+                    inputKind="wasapi_output_capture",
+                    inputSettings={},
+                    sceneItemEnabled=False,
+                )
+                created = True
+            try:
+                resp = client.get_input_properties_list_property_items(
+                    input_name=probe_name, prop_name="device_id"
+                )
+                items = getattr(resp, "property_items", []) or []
+                result: list[tuple[str, str]] = []
+                for it in items:
+                    val = str(it.get("itemValue", "") or "")
+                    lbl = str(it.get("itemName", "") or val)
+                    if val and val != "default":
+                        result.append((lbl, val))
+                result.sort(
+                    key=lambda x: (
+                        0 if any(k in x[0].lower() for k in ("cable", "virtual", "vb-audio")) else 1,
+                        x[0].lower(),
+                    )
+                )
+                return result
+            finally:
+                if created:
+                    try:
+                        client.remove_input(probe_name)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logger.debug("Could not enumerate OBS WASAPI output devices: %s", exc)
+            return []
 
     def capture_preview_png(self, width: int = 960, height: int = 540) -> bytes:
         """Capture a PNG preview snapshot of the active OBS scene."""
