@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wemeet-auto-recorder"
+version = "0.1.0"
+description = "Windows desktop tool for automated Tencent Meeting joining and local OBS Studio recording."
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.8.0",
+    "obsws-python>=1.7.0",
+    "uiautomation>=2.0.20",
+    "pywin32>=308",
+    "psutil>=6.0.0",
+    "APScheduler>=3.10.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

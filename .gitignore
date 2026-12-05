@@ -1,0 +1,27 @@
+# Python & Virtual Environment
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local runtime data, encrypted credentials, logs & recordings (NEVER commit!)
+data/
+logs/
+*.db
+*.sqlite3
+*.mkv
+*.mp4
+*.bak
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+assets/app.ico
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

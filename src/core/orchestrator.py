@@ -1,0 +1,783 @@
+"""Central state machine coordinating scheduled joins, auto-watch, OBS, and remuxing."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import Enum
+from pathlib import Path
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
+from PySide6.QtCore import QObject, Signal
+
+from src.core.power import PowerGuard
+from src.recorder.obs_controller import OBSController
+from src.recorder.remuxer import build_output_mp4_path, remux_mkv_to_mp4
+from src.storage.config import AppSettings, SettingsManager
+from src.storage.database import Account, Database, MeetingTask, RecordingRecord
+from src.wemeet.controller import WeMeetController
+from src.wemeet.detector import (
+    WeMeetClientState,
+    WeMeetDetector,
+    WeMeetSnapshot,
+    WindowInfo,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class RecorderState(str, Enum):
+    IDLE = "idle"
+    ENSURING_LOGIN = "ensuring_login"
+    WAITING_USER_LOGIN = "waiting_user_login"
+    JOINING = "joining"
+    RECORDING = "recording"
+    FINALIZING = "finalizing"
+
+
+@dataclass
+class ActiveSession:
+    recording: RecordingRecord
+    task: MeetingTask | None
+    trigger_source: str
+    started_monotonic: float
+    max_duration_seconds: float | None
+    auto_leave_on_end: bool
+    last_bound_hwnd: int = 0
+    last_bound_title: str = ""
+    not_in_meeting_since: float | None = None
+
+
+class RecordingOrchestrator(QObject):
+    """Coordinates background watcher, scheduler, WeMeet automation, and OBS recording."""
+
+    state_changed = Signal(str, str)  # (state_value, human_message)
+    wemeet_status_updated = Signal(object)  # WeMeetSnapshot
+    recording_tick = Signal(int, str, str)  # (elapsed_seconds, title, trigger_source)
+    tasks_updated = Signal()
+    recordings_updated = Signal()
+    accounts_updated = Signal()
+    account_verify_finished = Signal(bool, str)  # (ok, message)
+    notification = Signal(str, str)  # (title, message)
+    log_message = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        settings_manager: SettingsManager,
+        db: Database,
+        detector: WeMeetDetector | None = None,
+        wemeet_ctrl: WeMeetController | None = None,
+        obs_ctrl: OBSController | None = None,
+        power_guard: PowerGuard | None = None,
+    ) -> None:
+        super().__init__()
+        self.settings_manager = settings_manager
+        self.settings: AppSettings = settings_manager.load()
+        self.db = db
+        self.detector = detector or WeMeetDetector()
+        self.wemeet = wemeet_ctrl or WeMeetController(
+            self.settings.wemeet_exe, detector=self.detector
+        )
+        self.obs = obs_ctrl or OBSController(self.settings)
+        self.power_guard = power_guard or PowerGuard()
+
+        self._lock = threading.RLock()
+        self._state = RecorderState.IDLE
+        self._session: ActiveSession | None = None
+        self._stop_event = threading.Event()
+        self._stop_recording_requested = False
+        self._leave_on_manual_stop = False
+        self._consecutive_in_meeting = 0
+        self._popup_check_counter = 0
+        self._pinned_preview_window: WindowInfo | None = None
+        self._pinned_monitor_mode: bool = False
+        self._watch_thread: threading.Thread | None = None
+        self._scheduler = BackgroundScheduler(timezone=datetime.now().astimezone().tzinfo)
+
+    @property
+    def state(self) -> RecorderState:
+        with self._lock:
+            return self._state
+
+    @property
+    def active_session(self) -> ActiveSession | None:
+        with self._lock:
+            return self._session
+
+    def _set_state(self, new_state: RecorderState, message: str) -> None:
+        with self._lock:
+            self._state = new_state
+        self._log(f"[状态] {new_state.value}: {message}")
+        self.state_changed.emit(new_state.value, message)
+
+    def _log(self, msg: str) -> None:
+        logger.info(msg)
+        self.log_message.emit(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
+    # ---------------- Lifecycle ----------------
+
+    def start(self) -> None:
+        if not self._scheduler.running:
+            self._scheduler.start()
+        self.reload_scheduler()
+        if self._watch_thread is None or not self._watch_thread.is_alive():
+            self._stop_event.clear()
+            self._watch_thread = threading.Thread(
+                target=self._watch_loop, name="WeMeetWatchLoop", daemon=True
+            )
+            self._watch_thread.start()
+        self._log("后台调度与腾讯会议监听器已启动。")
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        if self.state == RecorderState.RECORDING:
+            self.stop_current_recording(leave_meeting=False)
+            time.sleep(1.5)
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=False)
+        self.power_guard.release()
+        self.obs.disconnect()
+
+    def apply_settings(self, new_settings: AppSettings) -> None:
+        self.settings = new_settings
+        self.settings_manager.save(new_settings)
+        self.wemeet.wemeet_exe = new_settings.wemeet_exe
+        self.obs.update_settings(new_settings)
+        self.reload_scheduler()
+        self._log("设置已保存并生效。")
+
+    def set_auto_watch_enabled(self, enabled: bool) -> None:
+        self.settings.auto_watch_enabled = enabled
+        self.settings_manager.save(self.settings)
+        self._log(f"手动入会后台自动监听已{'开启' if enabled else '暂停'}。")
+
+    # ---------------- Scheduling ----------------
+
+    def reload_scheduler(self) -> None:
+        if not self._scheduler.running:
+            return
+        self._scheduler.remove_all_jobs()
+        now = datetime.now()
+        lead = timedelta(seconds=max(0, self.settings.pre_join_seconds))
+
+        for task in self.db.list_tasks(include_finished=False):
+            if task.status != "pending" or task.id is None:
+                continue
+            if task.trigger_type == "once" and task.start_time:
+                try:
+                    dt = datetime.strptime(task.start_time, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+                run_at = dt - lead
+                if run_at < now - timedelta(minutes=10):
+                    # Past missed window
+                    continue
+                if run_at < now:
+                    run_at = now + timedelta(seconds=2)
+                self._scheduler.add_job(
+                    self._dispatch_scheduled_task,
+                    trigger=DateTrigger(run_date=run_at),
+                    args=[task.id],
+                    id=f"task_{task.id}",
+                    replace_existing=True,
+                )
+            elif task.trigger_type == "weekly" and task.start_time and task.weekday is not None:
+                try:
+                    t = datetime.strptime(task.start_time, "%H:%M")
+                except ValueError:
+                    try:
+                        t = datetime.strptime(task.start_time, "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        continue
+                # Subtract lead time
+                dummy = datetime(2026, 1, 5 + int(task.weekday), t.hour, t.minute) - lead
+                cron_dow = dummy.weekday()  # 0=Mon..6=Sun
+                self._scheduler.add_job(
+                    self._dispatch_scheduled_task,
+                    trigger=CronTrigger(
+                        day_of_week=cron_dow, hour=dummy.hour, minute=dummy.minute
+                    ),
+                    args=[task.id],
+                    id=f"task_{task.id}",
+                    replace_existing=True,
+                )
+
+    def _dispatch_scheduled_task(self, task_id: int) -> None:
+        task = self.db.get_task(task_id)
+        if not task or task.status != "pending":
+            return
+        threading.Thread(
+            target=self.execute_meeting_task,
+            args=(task, "scheduled"),
+            name=f"TaskRunner-{task_id}",
+            daemon=True,
+        ).start()
+
+    def trigger_immediate_join(
+        self,
+        *,
+        title: str,
+        meeting_code: str,
+        meeting_password: str = "",
+        account_id: int | None = None,
+        max_duration_minutes: int = 180,
+        mute_mic: bool = True,
+        disable_camera: bool = True,
+        auto_leave_on_end: bool = True,
+    ) -> MeetingTask:
+        task = self.db.create_task(
+            title=title or f"快速录屏_{meeting_code}",
+            meeting_code=meeting_code,
+            meeting_password=meeting_password,
+            account_id=account_id,
+            trigger_type="immediate",
+            start_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            max_duration_minutes=max_duration_minutes,
+            mute_mic=mute_mic,
+            disable_camera=disable_camera,
+            auto_leave_on_end=auto_leave_on_end,
+        )
+        self.tasks_updated.emit()
+        threading.Thread(
+            target=self.execute_meeting_task,
+            args=(task, "immediate"),
+            name=f"ImmediateTask-{task.id}",
+            daemon=True,
+        ).start()
+        return task
+
+    # ---------------- Account Verification ----------------
+
+    def verify_account_login_async(self, account_id: int | None = None) -> None:
+        threading.Thread(
+            target=self._verify_account_login_worker,
+            args=(account_id,),
+            name="AccountVerifyWorker",
+            daemon=True,
+        ).start()
+
+    def _verify_account_login_worker(self, account_id: int | None) -> None:
+        account: Account | None = (
+            self.db.get_account(account_id)
+            if account_id is not None
+            else self.db.get_default_account()
+        )
+        self._log(
+            f"正在检测腾讯会议客户端登录状态（账号: {account.alias if account else '默认客户端'}）..."
+        )
+        try:
+            snap = self.wemeet.ensure_logged_in(
+                account,
+                on_user_action_required=lambda msg: self.notification.emit(
+                    "需要完成腾讯会议登录", msg
+                ),
+                wait_timeout_seconds=120.0,
+                bring_to_front=True,
+            )
+            self.wemeet_status_updated.emit(snap)
+            if snap.state in (
+                WeMeetClientState.LOGGED_IN_IDLE,
+                WeMeetClientState.IN_MEETING,
+                WeMeetClientState.WAITING_ROOM,
+            ):
+                if account and account.id is not None:
+                    self.db.mark_account_verified(account.id)
+                    self.accounts_updated.emit()
+                msg = f"腾讯会议登录态已就绪：{snap.detail}"
+                self._log(msg)
+                self.notification.emit("账号登录已就绪", msg)
+                self.account_verify_finished.emit(True, msg)
+            else:
+                msg = f"登录态尚未就绪：{snap.detail}"
+                self._log(msg)
+                self.notification.emit("登录未完成", msg)
+                self.account_verify_finished.emit(False, msg)
+        except Exception as exc:
+            msg = f"检测账号登录失败: {exc}"
+            self._log(msg)
+            self.notification.emit("账号检测失败", str(exc))
+            self.account_verify_finished.emit(False, msg)
+
+    def start_manual_recording_now(self) -> None:
+        """Immediately start recording the active Tencent Meeting window on demand."""
+        threading.Thread(
+            target=self._manual_record_worker,
+            name="ManualRecordStarter",
+            daemon=True,
+        ).start()
+
+    def _manual_record_worker(self) -> None:
+        if self.state != RecorderState.IDLE:
+            self.notification.emit("无法重复开录", "当前已在录屏或执行任务中。")
+            return
+        try:
+            snap = self.detector.inspect()
+            target_win = snap.meeting_window or (
+                max(snap.windows, key=lambda w: w.area) if snap.windows else None
+            )
+            title = (
+                (target_win.title if target_win and target_win.title else "")
+                or "腾讯会议手动录屏"
+            )
+            self._begin_recording_session(
+                window=target_win,
+                title=title,
+                meeting_code=snap.meeting_code,
+                trigger_source="manual",
+                task=None,
+                max_duration_seconds=None,
+                auto_leave_on_end=False,
+            )
+        except Exception as exc:
+            self._log(f"手动开始录屏失败: {exc}")
+            self.notification.emit("手动录屏失败", str(exc))
+
+    # ---------------- Task Execution ----------------
+
+    def execute_meeting_task(self, task: MeetingTask, trigger_source: str) -> None:
+        with self._lock:
+            if self._state != RecorderState.IDLE:
+                msg = f"当前状态为 {self._state.value}，跳过任务「{task.title}」"
+                self._log(msg)
+                if task.id is not None and task.trigger_type != "weekly":
+                    self.db.update_task_status(task.id, "failed", msg)
+                    self.tasks_updated.emit()
+                return
+            self._state = RecorderState.ENSURING_LOGIN
+
+        if task.id is not None:
+            self.db.update_task_status(task.id, "running")
+            self.tasks_updated.emit()
+
+        if self.settings.prevent_sleep_while_recording:
+            self.power_guard.acquire()
+
+        account = (
+            self.db.get_account(task.account_id)
+            if task.account_id is not None
+            else self.db.get_default_account()
+        )
+
+        try:
+            self._set_state(
+                RecorderState.ENSURING_LOGIN, f"准备账号并启动腾讯会议（{task.title}）"
+            )
+
+            def _on_login_prompt(msg: str) -> None:
+                self._set_state(RecorderState.WAITING_USER_LOGIN, msg)
+                self.notification.emit("腾讯会议需要人工验证登录", msg)
+
+            snap = self.wemeet.ensure_logged_in(
+                account,
+                on_user_action_required=_on_login_prompt,
+                wait_timeout_seconds=180.0,
+            )
+            if snap.state not in (
+                WeMeetClientState.LOGGED_IN_IDLE,
+                WeMeetClientState.IN_MEETING,
+                WeMeetClientState.WAITING_ROOM,
+            ):
+                raise RuntimeError(f"腾讯会议未完成登录，无法自动入会: {snap.detail}")
+
+            if account and account.id is not None:
+                self.db.mark_account_verified(account.id)
+                self.accounts_updated.emit()
+
+            self._set_state(
+                RecorderState.JOINING,
+                f"正在自动加入会议 {task.meeting_code}（{task.title}）...",
+            )
+            snap = self.wemeet.join_meeting(
+                meeting_code=task.meeting_code,
+                meeting_password=task.get_meeting_password(),
+                display_name=account.display_name if account else "",
+                mute_mic=task.mute_mic,
+                disable_camera=task.disable_camera,
+                join_timeout_seconds=120.0,
+            )
+            if snap.state != WeMeetClientState.IN_MEETING:
+                raise RuntimeError(f"未能成功进入会议室（当前状态: {snap.state.value}）")
+
+            self._begin_recording_session(
+                window=snap.meeting_window,
+                title=task.title,
+                meeting_code=task.meeting_code or snap.meeting_code,
+                trigger_source=trigger_source,
+                task=task,
+                max_duration_seconds=float(task.max_duration_minutes * 60)
+                if task.max_duration_minutes > 0
+                else None,
+                auto_leave_on_end=task.auto_leave_on_end,
+            )
+        except Exception as exc:
+            err_msg = str(exc)
+            self._log(f"任务「{task.title}」执行失败: {err_msg}")
+            if task.id is not None:
+                next_status = "pending" if task.trigger_type == "weekly" else "failed"
+                self.db.update_task_status(task.id, next_status, err_msg)
+                self.tasks_updated.emit()
+            self.power_guard.release()
+            self._set_state(RecorderState.IDLE, f"空闲（上次任务失败: {err_msg}）")
+            self.notification.emit("自动入会录屏失败", f"{task.title}: {err_msg}")
+
+    # ---------------- Recording Session Start / Stop ----------------
+
+    def _begin_recording_session(
+        self,
+        *,
+        window: WindowInfo | None,
+        title: str,
+        meeting_code: str,
+        trigger_source: str,
+        task: MeetingTask | None,
+        max_duration_seconds: float | None,
+        auto_leave_on_end: bool,
+    ) -> None:
+        if self.settings.prevent_sleep_while_recording:
+            self.power_guard.acquire()
+
+        self.obs.bind_wemeet_sources(window)
+        self.obs.start_recording(self.settings.ensure_output_dir())
+
+        rec = self.db.create_recording(
+            task_id=task.id if task else None,
+            title=title,
+            meeting_code=meeting_code,
+            trigger_source=trigger_source,
+        )
+        self.recordings_updated.emit()
+
+        with self._lock:
+            self._stop_recording_requested = False
+            self._leave_on_manual_stop = False
+            self._session = ActiveSession(
+                recording=rec,
+                task=task,
+                trigger_source=trigger_source,
+                started_monotonic=time.monotonic(),
+                max_duration_seconds=max_duration_seconds,
+                auto_leave_on_end=auto_leave_on_end,
+                last_bound_hwnd=window.hwnd if window else 0,
+                last_bound_title=window.title if window else "",
+            )
+
+        self._set_state(RecorderState.RECORDING, f"正在录制：{title}")
+        self.notification.emit("已自动开始录屏", f"会议「{title}」正在录制至本地。")
+
+    def stop_current_recording(self, leave_meeting: bool = False) -> None:
+        with self._lock:
+            if self._state != RecorderState.RECORDING:
+                return
+            self._stop_recording_requested = True
+            self._leave_on_manual_stop = leave_meeting
+        self._log("已收到手动停止录屏指令，正在结束录制...")
+
+    def _finalize_active_session(self, *, reason: str, should_leave: bool) -> None:
+        with self._lock:
+            session = self._session
+            if session is None:
+                return
+            self._session = None
+            self._stop_recording_requested = False
+            self._leave_on_manual_stop = False
+
+        self._set_state(RecorderState.FINALIZING, f"正在保存并转封装录屏（{reason}）...")
+
+        raw_mkv: Path | None = None
+        mp4_path_str = ""
+        duration_sec = max(0.0, time.monotonic() - session.started_monotonic)
+        file_size = 0
+        final_status = "completed"
+        err_msg = ""
+
+        try:
+            raw_mkv = self.obs.stop_recording()
+            # Wait briefly for OBS to flush MKV file trailer
+            if raw_mkv:
+                for _ in range(15):
+                    if raw_mkv.is_file() and raw_mkv.stat().st_size > 0:
+                        break
+                    time.sleep(0.5)
+
+            if should_leave:
+                self._log("按任务策略自动离开腾讯会议...")
+                self.wemeet.leave_meeting()
+
+            if raw_mkv and raw_mkv.is_file():
+                target_mp4 = build_output_mp4_path(
+                    self.settings.ensure_output_dir(),
+                    title=session.recording.title,
+                    meeting_code=session.recording.meeting_code,
+                )
+                remux_res = remux_mkv_to_mp4(
+                    ffmpeg_exe=self.settings.ffmpeg_exe,
+                    ffprobe_exe=self.settings.ffprobe_exe,
+                    raw_mkv_path=raw_mkv,
+                    target_mp4_path=target_mp4,
+                    delete_source=not self.settings.keep_raw_mkv,
+                )
+                mp4_path_str = str(remux_res.mp4_path)
+                if remux_res.duration_seconds > 0:
+                    duration_sec = remux_res.duration_seconds
+                file_size = remux_res.file_size_bytes
+            else:
+                final_status = "failed"
+                err_msg = "OBS 未返回有效录制文件"
+        except Exception as exc:
+            final_status = "failed"
+            err_msg = str(exc)
+            self._log(f"录屏保存/转封装异常: {err_msg}")
+        finally:
+            if session.recording.id is not None:
+                self.db.finish_recording(
+                    session.recording.id,
+                    status=final_status,
+                    raw_mkv_path=str(raw_mkv) if raw_mkv else "",
+                    mp4_path=mp4_path_str,
+                    duration_seconds=duration_sec,
+                    file_size_bytes=file_size,
+                    error_message=err_msg,
+                )
+                self.recordings_updated.emit()
+
+            if session.task and session.task.id is not None:
+                task_status = (
+                    "pending"
+                    if session.task.trigger_type == "weekly"
+                    else ("completed" if final_status == "completed" else "failed")
+                )
+                self.db.update_task_status(session.task.id, task_status, err_msg)
+                self.tasks_updated.emit()
+
+            self.power_guard.release()
+            self._set_state(RecorderState.IDLE, "空闲，等待定时任务或会议启动")
+            if final_status == "completed":
+                self.notification.emit(
+                    "录屏已保存",
+                    f"「{session.recording.title}」已保存至 {mp4_path_str}",
+                )
+            else:
+                self.notification.emit("录屏保存失败", err_msg)
+
+    # ---------------- Background Watch Loop ----------------
+
+    def _watch_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.poll_once()
+            except Exception as exc:
+                logger.exception("Error in WeMeet watch loop: %s", exc)
+            self._stop_event.wait(max(0.5, float(self.settings.poll_interval_seconds)))
+
+    def poll_once(self) -> WeMeetSnapshot:
+        """Execute a single watcher tick (also directly callable in unit tests)."""
+        snap = self.detector.inspect()
+        self.wemeet_status_updated.emit(snap)
+        current_state = self.state
+
+        if current_state == RecorderState.IDLE:
+            if self.settings.auto_watch_enabled and snap.state == WeMeetClientState.IN_MEETING:
+                self._consecutive_in_meeting += 1
+                if self._consecutive_in_meeting >= 2:
+                    self._consecutive_in_meeting = 0
+                    win = snap.meeting_window
+                    title = (win.title if win and win.title else "") or (
+                        f"腾讯会议_{snap.meeting_code}" if snap.meeting_code else "腾讯会议"
+                    )
+                    self._log(f"监听模式检测到手动入会：{title}，正在自动启动录屏...")
+                    try:
+                        self._begin_recording_session(
+                            window=win,
+                            title=title,
+                            meeting_code=snap.meeting_code,
+                            trigger_source="auto_watch",
+                            task=None,
+                            max_duration_seconds=None,
+                            auto_leave_on_end=False,
+                        )
+                    except Exception as exc:
+                        self._log(f"监听模式启动录屏失败: {exc}")
+                        self.notification.emit("自动录屏启动失败", str(exc))
+            else:
+                self._consecutive_in_meeting = 0
+
+        elif current_state == RecorderState.RECORDING:
+            self._handle_recording_tick(snap)
+
+        return snap
+
+    def _handle_recording_tick(self, snap: WeMeetSnapshot) -> None:
+        with self._lock:
+            session = self._session
+            manual_stop = self._stop_recording_requested
+            leave_on_manual = self._leave_on_manual_stop
+        if session is None:
+            return
+
+        now_mono = time.monotonic()
+        elapsed = int(now_mono - session.started_monotonic)
+        self.recording_tick.emit(elapsed, session.recording.title, session.trigger_source)
+
+        # 1. Manual stop requested
+        if manual_stop:
+            self._finalize_active_session(
+                reason="用户手动停止", should_leave=leave_on_manual
+            )
+            return
+
+        # 2. Max duration exceeded (scheduled/immediate tasks)
+        if (
+            session.max_duration_seconds is not None
+            and elapsed >= session.max_duration_seconds
+        ):
+            self._finalize_active_session(
+                reason="已达预设最大时长", should_leave=session.auto_leave_on_end
+            )
+            return
+
+        # 3. Auto-dismiss official "meeting is being recorded" popup every ~3 ticks
+        if self.settings.auto_dismiss_recording_popup and snap.windows:
+            self._popup_check_counter += 1
+            if self._popup_check_counter % 3 == 0:
+                if self.wemeet.dismiss_recording_notice_popup(snap.windows):
+                    self._log("已自动关闭腾讯会议官方“正在录制”提示弹框，防止遮挡画面。")
+
+        # 4. Meeting window rebind & end detection
+        if session.trigger_source == "manual":
+            # In manual recording mode, stay recording until user clicks stop or target window disappears
+            if snap.meeting_window and (
+                snap.meeting_window.hwnd != session.last_bound_hwnd
+                or snap.meeting_window.title != session.last_bound_title
+            ):
+                try:
+                    self.obs.bind_wemeet_sources(snap.meeting_window)
+                    session.last_bound_hwnd = snap.meeting_window.hwnd
+                    session.last_bound_title = snap.meeting_window.title
+                except Exception as exc:
+                    logger.debug("Manual rebind failed: %s", exc)
+            return
+
+        if snap.state == WeMeetClientState.IN_MEETING and not snap.meeting_ended_dialog:
+            session.not_in_meeting_since = None
+            win = snap.meeting_window
+            if win and (
+                win.hwnd != session.last_bound_hwnd
+                or win.title != session.last_bound_title
+            ):
+                try:
+                    self.obs.bind_wemeet_sources(win)
+                    session.last_bound_hwnd = win.hwnd
+                    session.last_bound_title = win.title
+                    self._log(f"检测到会议窗口变化，已动态重绑画面：{win.title}")
+                except Exception as exc:
+                    logger.debug("Dynamic rebind failed: %s", exc)
+        else:
+            # For nxui scheduled/immediate joins, also keep recording as long as the bound meeting HWND still exists
+            bound_still_alive = session.last_bound_hwnd != 0 and any(
+                w.hwnd == session.last_bound_hwnd for w in snap.windows
+            )
+            if bound_still_alive and not snap.meeting_ended_dialog:
+                session.not_in_meeting_since = None
+                return
+
+            # Grace period before declaring meeting ended
+            if session.not_in_meeting_since is None:
+                session.not_in_meeting_since = now_mono
+            elif (now_mono - session.not_in_meeting_since) >= self.settings.end_grace_seconds:
+                self._finalize_active_session(
+                    reason="检测到会议已结束或已退出", should_leave=False
+                )
+
+    def capture_live_preview_frame(
+        self,
+        *,
+        target_mode: str = "auto",
+        selected_window: WindowInfo | None = None,
+        width: int = 1280,
+        height: int = 720,
+    ) -> tuple[bytes, str]:
+        """Bind OBS preview source according to mode and return (png_bytes, source_desc)."""
+        snap = self.detector.inspect()
+        if target_mode == "monitor":
+            orig_mode = self.settings.capture_mode
+            self.settings.capture_mode = "monitor"
+            try:
+                self.obs.bind_wemeet_sources(None)
+            finally:
+                self.settings.capture_mode = orig_mode
+            desc = "显示器整屏捕获"
+        elif target_mode == "window" and selected_window is not None:
+            self.obs.bind_wemeet_sources(selected_window)
+            desc = f"窗口：{selected_window.title or selected_window.class_name} ({selected_window.width}x{selected_window.height})"
+        else:
+            win = snap.meeting_window or (
+                max(snap.windows, key=lambda w: w.area) if snap.windows else None
+            )
+            self.obs.bind_wemeet_sources(win)
+            desc = (
+                f"自动锁定：{win.title or win.class_name} ({win.width}x{win.height})"
+                if win
+                else "未检测到腾讯会议窗口，当前回退显示桌面画面"
+            )
+        png = self.obs.capture_preview_png(width=width, height=height)
+        return png, desc
+
+    # ---------------- Diagnostics & Test Recording ----------------
+
+    def run_test_recording(self, duration_seconds: int = 5) -> tuple[bytes, Path]:
+        """Run a short test recording via OBS + FFmpeg remux and return (preview_png, mp4_path)."""
+        if self.state != RecorderState.IDLE:
+            raise RuntimeError("当前正在执行会议任务或录屏，请先停止后再试录。")
+
+        snap = self.detector.inspect()
+        target_win = snap.meeting_window or (snap.windows[0] if snap.windows else None)
+        self.obs.bind_wemeet_sources(target_win)
+        time.sleep(0.8)
+        preview_png = self.obs.capture_preview_png()
+
+        self.obs.start_recording(self.settings.ensure_output_dir())
+        time.sleep(max(2, duration_seconds))
+        raw_mkv = self.obs.stop_recording()
+        if not raw_mkv:
+            raise RuntimeError("OBS 未生成测试录制文件")
+        for _ in range(10):
+            if raw_mkv.is_file() and raw_mkv.stat().st_size > 0:
+                break
+            time.sleep(0.4)
+
+        out_mp4 = build_output_mp4_path(
+            self.settings.ensure_output_dir(),
+            title="环境测试录屏",
+            meeting_code="",
+        )
+        res = remux_mkv_to_mp4(
+            ffmpeg_exe=self.settings.ffmpeg_exe,
+            ffprobe_exe=self.settings.ffprobe_exe,
+            raw_mkv_path=raw_mkv,
+            target_mp4_path=out_mp4,
+            delete_source=not self.settings.keep_raw_mkv,
+        )
+        rec = self.db.create_recording(
+            task_id=None,
+            title="环境测试录屏",
+            meeting_code="",
+            trigger_source="test",
+            raw_mkv_path=str(raw_mkv),
+        )
+        if rec.id is not None:
+            self.db.finish_recording(
+                rec.id,
+                status="completed",
+                raw_mkv_path=str(raw_mkv),
+                mp4_path=str(res.mp4_path),
+                duration_seconds=res.duration_seconds,
+                file_size_bytes=res.file_size_bytes,
+            )
+            self.recordings_updated.emit()
+        return preview_png, res.mp4_path
