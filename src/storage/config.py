@@ -175,6 +175,8 @@ class AppSettings:
     # Persistent login state cache (avoids redundant QR popups once client session is logged in)
     session_persisted: bool = False
     last_login_verified_at: str = ""
+    # Built-in UI theme ID
+    ui_theme: str = "nebula_violet"
 
     def ensure_obs_password(self) -> str:
         """Return plaintext OBS WebSocket password, generating and encrypting if absent."""

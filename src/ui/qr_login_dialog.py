@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 from src.core.orchestrator import RecordingOrchestrator
 from src.storage.database import Database
 from src.ui.effects import PulsingDot, ScanLaserWidget
+from src.ui.theme import get_theme
 from src.wemeet.detector import WeMeetClientState
 
 TENCENT_MEETING_WEB_LOGIN_URL = "https://meeting.tencent.com/user-center/login"
@@ -81,6 +82,8 @@ class QRLoginDialog(QDialog):
         layout.addWidget(desc)
 
         self.scanner = ScanLaserWidget()
+        active_theme = get_theme(self.orchestrator.settings.ui_theme)
+        self.scanner.set_theme(active_theme)
         layout.addWidget(self.scanner)
 
         card = QFrame()
@@ -90,9 +93,11 @@ class QRLoginDialog(QDialog):
         c_layout.setSpacing(6)
 
         st_row = QHBoxLayout()
-        self.dot = PulsingDot("#a78bfa")
+        self.dot = PulsingDot(active_theme.accent)
         self.status_title = QLabel("正在唤起腾讯会议扫码登录窗口...")
-        self.status_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #ddd6fe;")
+        self.status_title.setStyleSheet(
+            f"font-size: 14px; font-weight: 700; color: {active_theme.pill_text};"
+        )
         st_row.addWidget(self.dot)
         st_row.addWidget(self.status_title, 1)
         c_layout.addLayout(st_row)

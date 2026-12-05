@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -34,7 +35,7 @@ from src.ui.qr_login_dialog import QRLoginDialog
 from src.ui.recordings_page import RecordingsPage
 from src.ui.settings_page import SettingsPage
 from src.ui.tasks_page import TasksPage
-from src.ui.theme import build_app_icon
+from src.ui.theme import THEMES, ThemeSpec, build_app_icon, build_qss, get_theme
 from src.ui.tray import SystemTrayController
 from src.wemeet.detector import WeMeetClientState, WeMeetSnapshot
 
@@ -46,15 +47,18 @@ class MainWindow(QMainWindow):
         self.orchestrator = orchestrator
         self._force_quit = False
         self._qr_dialog: QRLoginDialog | None = None
+        self._theme: ThemeSpec = get_theme(self.orchestrator.settings.ui_theme)
+        self._is_recording = False
 
         self.setWindowTitle("WeMeet AutoRecorder // 多平台智能会议录屏终端 (腾讯会议 · Zoom · Google Meet)")
-        self.setWindowIcon(build_app_icon(recording=False))
+        self.setWindowIcon(build_app_icon(recording=False, theme=self._theme))
         self.resize(1200, 760)
         self.setMinimumSize(980, 640)
 
         self._build_ui()
         self._build_tray()
         self._connect_signals()
+        self.apply_theme(self._theme.id, persist=False)
         self._refresh_session_badge()
         QTimer.singleShot(1100, self._check_initial_login)
 
@@ -82,23 +86,23 @@ class MainWindow(QMainWindow):
 
         brand_text_col = QVBoxLayout()
         brand_text_col.setSpacing(1)
-        brand = QLabel("WEMEET REC")
-        brand.setStyleSheet(
-            "font-size: 16px; font-weight: 800; color: #f8fafc; letter-spacing: 1px;"
+        self.brand_label = QLabel("TELENET REC")
+        self.brand_label.setStyleSheet(
+            "font-size: 16px; font-weight: 800; letter-spacing: 1px;"
         )
-        sub = QLabel("MULTI-PLATFORM · v0.4")
-        sub.setStyleSheet(
-            "font-size: 10px; font-weight: 700; color: #a78bfa; letter-spacing: 1.2px;"
+        self.sub_label = QLabel("MULTI-PLATFORM · v0.5")
+        self.sub_label.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; color: {self._theme.accent}; letter-spacing: 1.2px;"
         )
-        brand_text_col.addWidget(brand)
-        brand_text_col.addWidget(sub)
+        brand_text_col.addWidget(self.brand_label)
+        brand_text_col.addWidget(self.sub_label)
         brand_row.addLayout(brand_text_col, 1)
         sb_layout.addLayout(brand_row)
 
-        divider = QFrame()
-        divider.setFixedHeight(1)
-        divider.setStyleSheet("background-color: rgba(167, 139, 250, 0.18); margin: 6px 0;")
-        sb_layout.addWidget(divider)
+        self.sb_divider = QFrame()
+        self.sb_divider.setFixedHeight(1)
+        self.sb_divider.setStyleSheet(f"background-color: {self._theme.border}; margin: 6px 0;")
+        sb_layout.addWidget(self.sb_divider)
 
         self.nav_buttons: list[QPushButton] = []
         nav_items = [
@@ -125,17 +129,17 @@ class MainWindow(QMainWindow):
         t_layout.setContentsMargins(12, 10, 12, 10)
         t_layout.setSpacing(6)
 
-        t_hdr = QLabel("SYSTEM TELEMETRY")
-        t_hdr.setStyleSheet(
-            "font-size: 10px; font-weight: 700; color: #ddd6fe; letter-spacing: 1.2px;"
+        self.tele_hdr = QLabel("SYSTEM TELEMETRY")
+        self.tele_hdr.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; color: {self._theme.pill_text}; letter-spacing: 1.2px;"
         )
-        t_layout.addWidget(t_hdr)
+        t_layout.addWidget(self.tele_hdr)
 
         sess_row = QHBoxLayout()
         sess_row.setSpacing(6)
         self.session_dot = PulsingDot("#fbbf24")
         self.session_text = QLabel("登录态检测中...")
-        self.session_text.setStyleSheet("font-size: 12px; color: #e2e8f0; font-weight: 600;")
+        self.session_text.setStyleSheet("font-size: 12px; font-weight: 600;")
         sess_row.addWidget(self.session_dot)
         sess_row.addWidget(self.session_text, 1)
         t_layout.addLayout(sess_row)
@@ -147,6 +151,18 @@ class MainWindow(QMainWindow):
         t_layout.addWidget(gpu_lbl)
 
         sb_layout.addWidget(tele_card)
+
+        # Quick live theme switcher right in the sidebar
+        self.theme_quick_combo = QComboBox()
+        self.theme_quick_combo.setToolTip("实时切换 6 套内置科技配色（免重启）")
+        for tid, spec in THEMES.items():
+            short_name = spec.name.split("（")[0]
+            self.theme_quick_combo.addItem(f"主题：{short_name}", tid)
+        idx = self.theme_quick_combo.findData(self._theme.id)
+        if idx >= 0:
+            self.theme_quick_combo.setCurrentIndex(idx)
+        self.theme_quick_combo.currentIndexChanged.connect(self._on_sidebar_theme_changed)
+        sb_layout.addWidget(self.theme_quick_combo)
 
         self.log_toggle_btn = QPushButton("▸ 展开终端日志")
         self.log_toggle_btn.setObjectName("GhostButton")
@@ -290,9 +306,11 @@ class MainWindow(QMainWindow):
             on_open_folder=self._open_output_dir,
             on_quit=self.quit_application,
             initial_watch_enabled=self.orchestrator.settings.auto_watch_enabled,
+            theme=self._theme,
         )
 
     def _connect_signals(self) -> None:
+        self.settings_page.theme_changed.connect(self.apply_theme)
         self.orchestrator.state_changed.connect(self._on_state_changed)
         self.orchestrator.wemeet_status_updated.connect(self._on_wemeet_status)
         self.orchestrator.recording_tick.connect(self._on_recording_tick)
@@ -305,6 +323,56 @@ class MainWindow(QMainWindow):
         self.orchestrator.recordings_updated.connect(self.recordings_page.refresh)
         self.orchestrator.notification.connect(self.tray.notify)
         self.orchestrator.log_message.connect(self.log_box.appendPlainText)
+
+    def _on_sidebar_theme_changed(self) -> None:
+        tid = str(self.theme_quick_combo.currentData() or "")
+        if tid:
+            self.apply_theme(tid, persist=True)
+
+    def apply_theme(self, theme_id: str, persist: bool = True) -> None:
+        """Apply one of the 6 built-in themes live across the entire app without restarting."""
+        t = get_theme(theme_id)
+        self._theme = t
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(build_qss(t))
+
+        self.orb.set_theme(t)
+        self.watch_toggle.set_theme(t)
+        self.tray.set_theme(t)
+        self.setWindowIcon(build_app_icon(recording=self._is_recording, theme=t))
+
+        self.sub_label.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; color: {t.accent}; letter-spacing: 1.2px;"
+        )
+        self.sb_divider.setStyleSheet(f"background-color: {t.border}; margin: 6px 0;")
+        self.tele_hdr.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; color: {t.pill_text}; letter-spacing: 1.2px;"
+        )
+        self.log_box.setStyleSheet(
+            f"background-color: {t.log_bg}; color: {t.log_fg}; "
+            f"border-top: 1px solid {t.border_hover}; "
+            "border-radius: 0px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px;"
+        )
+
+        if not self._is_recording:
+            self.state_dot.set_color(t.accent)
+            self.state_badge.setStyleSheet(
+                f"padding: 5px 12px; border-radius: 14px; font-weight: 600; "
+                f"background-color: {t.pill_bg}; border: 1px solid {t.border_hover}; color: {t.pill_text};"
+            )
+
+        # Sync both sidebar combo and settings page combo
+        sb_idx = self.theme_quick_combo.findData(t.id)
+        if sb_idx >= 0 and sb_idx != self.theme_quick_combo.currentIndex():
+            self.theme_quick_combo.blockSignals(True)
+            self.theme_quick_combo.setCurrentIndex(sb_idx)
+            self.theme_quick_combo.blockSignals(False)
+        self.settings_page.set_theme_selection(t.id)
+
+        if persist and self.orchestrator.settings.ui_theme != t.id:
+            self.orchestrator.settings.ui_theme = t.id
+            self.orchestrator.settings_manager.save(self.orchestrator.settings)
 
     def _refresh_session_badge(self) -> None:
         if self.orchestrator.settings.session_persisted:
@@ -401,6 +469,7 @@ class MainWindow(QMainWindow):
 
     def _on_state_changed(self, state_val: str, message: str) -> None:
         is_rec = state_val == RecorderState.RECORDING.value
+        self._is_recording = is_rec
         self.state_badge.setText(message)
         self.orb.set_recording(is_rec)
         self.wave_bar.set_active(is_rec)
@@ -412,17 +481,18 @@ class MainWindow(QMainWindow):
                 "border: 1px solid rgba(251, 113, 133, 0.55); color: #fecdd3;"
             )
         else:
-            self.state_dot.set_color("#a78bfa")
+            t = self._theme
+            self.state_dot.set_color(t.accent)
             self.state_badge.setStyleSheet(
-                "padding: 5px 12px; border-radius: 14px; font-weight: 600; "
-                "background-color: rgba(139, 92, 246, 0.16); "
-                "border: 1px solid rgba(167, 139, 250, 0.38); color: #ddd6fe;"
+                f"padding: 5px 12px; border-radius: 14px; font-weight: 600; "
+                f"background-color: {t.pill_bg}; "
+                f"border: 1px solid {t.border_hover}; color: {t.pill_text};"
             )
             self.timer_label.setText("")
 
         self.stop_btn.setVisible(is_rec)
         self.manual_rec_btn.setVisible(state_val == RecorderState.IDLE.value)
-        self.setWindowIcon(build_app_icon(recording=is_rec))
+        self.setWindowIcon(build_app_icon(recording=is_rec, theme=self._theme))
         self.tray.set_recording_state(is_rec, message)
 
     def _on_wemeet_status(self, snap: WeMeetSnapshot) -> None:

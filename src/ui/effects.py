@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.ui.theme import DEFAULT_THEME_ID, THEMES, ThemeSpec
+
 
 class TechOrbWidget(QWidget):
     """Animated glowing cyber-radar ring in the sidebar header."""
@@ -40,10 +42,15 @@ class TechOrbWidget(QWidget):
         self._angle = 0.0
         self._pulse = 0.0
         self._recording = False
+        self._theme: ThemeSpec = THEMES[DEFAULT_THEME_ID]
         self._timer = QTimer(self)
         self._timer.setInterval(33)  # ~30fps smooth & ultra-low CPU
         self._timer.timeout.connect(self._tick)
         self._timer.start()
+
+    def set_theme(self, theme: ThemeSpec) -> None:
+        self._theme = theme
+        self.update()
 
     def set_recording(self, recording: bool) -> None:
         self._recording = recording
@@ -59,8 +66,8 @@ class TechOrbWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         cx, cy = self.width() / 2.0, self.height() / 2.0
-        primary = QColor("#fb7185") if self._recording else QColor("#a78bfa")
-        secondary = QColor("#e11d48") if self._recording else QColor("#ec4899")
+        primary = QColor("#fb7185") if self._recording else QColor(self._theme.accent)
+        secondary = QColor("#e11d48") if self._recording else QColor(self._theme.accent2)
 
         # Outer breathing halo
         halo_alpha = int(45 + 35 * (0.5 + 0.5 * math.sin(self._pulse)))
@@ -198,6 +205,7 @@ class AnimatedSwitch(QAbstractButton):
         self.setChecked(checked)
         self.setText(text)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._theme: ThemeSpec = THEMES[DEFAULT_THEME_ID]
         self._offset = 1.0 if checked else 0.0
         self._anim = QPropertyAnimation(self, b"knobOffset", self)
         self._anim.setDuration(180)
@@ -205,6 +213,10 @@ class AnimatedSwitch(QAbstractButton):
         self.toggled.connect(self._on_toggled)
         self.setMinimumHeight(26)
         self.setMinimumWidth(46 + (len(text) * 14 if text else 0))
+
+    def set_theme(self, theme: ThemeSpec) -> None:
+        self._theme = theme
+        self.update()
 
     def _get_offset(self) -> float:
         return self._offset
@@ -232,24 +244,24 @@ class AnimatedSwitch(QAbstractButton):
 
         if self._offset > 0.05:
             grad = QLinearGradient(0, y0, track_w, y0)
-            grad.setColorAt(0.0, QColor("#8b5cf6"))
-            grad.setColorAt(1.0, QColor("#ec4899"))
+            grad.setColorAt(0.0, QColor(self._theme.accent))
+            grad.setColorAt(1.0, QColor(self._theme.accent2))
             painter.setBrush(QBrush(grad))
-            painter.setPen(QPen(QColor("#c4b5fd"), 1.0))
+            painter.setPen(QPen(QColor(self._theme.accent_light_border), 1.0))
         else:
-            painter.setBrush(QColor("#272732"))
-            painter.setPen(QPen(QColor("#3f3f4e"), 1.0))
+            painter.setBrush(QColor(self._theme.switch_off_bg))
+            painter.setPen(QPen(QColor(self._theme.switch_off_border), 1.0))
         painter.drawRoundedRect(track_rect, track_h / 2.0, track_h / 2.0)
 
         knob_d = 16.0
         knob_x = 4.0 + self._offset * (track_w - knob_d - 6.0)
         knob_y = y0 + (track_h - knob_d) / 2.0
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#f8fafc"))
+        painter.setBrush(QColor("#ffffff"))
         painter.drawEllipse(QRectF(knob_x, knob_y, knob_d, knob_d))
 
         if self.text():
-            painter.setPen(QColor("#e2e8f0"))
+            painter.setPen(QColor(self._theme.text))
             painter.drawText(
                 QRectF(track_w + 10.0, 0, self.width() - track_w - 10.0, self.height()),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
@@ -267,10 +279,15 @@ class ScanLaserWidget(QWidget):
         self._pos = 0.0
         self._dir = 1.0
         self._done = False
+        self._theme: ThemeSpec = THEMES[DEFAULT_THEME_ID]
         self._timer = QTimer(self)
         self._timer.setInterval(30)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
+
+    def set_theme(self, theme: ThemeSpec) -> None:
+        self._theme = theme
+        self.update()
 
     def set_done(self, done: bool) -> None:
         self._done = done
@@ -293,9 +310,11 @@ class ScanLaserWidget(QWidget):
         w, h = float(self.width()), float(self.height())
 
         # Dark glass frame
-        painter.setBrush(QColor("#0a0a10"))
-        accent = QColor("#34d399") if self._done else QColor("#a78bfa")
-        painter.setPen(QPen(QColor(167, 139, 250, 70) if not self._done else QColor(52, 211, 153, 130), 1.0))
+        painter.setBrush(QColor(self._theme.laser_bg))
+        accent = QColor("#34d399") if self._done else QColor(self._theme.accent)
+        border_c = QColor(accent)
+        border_c.setAlpha(130 if self._done else 75)
+        painter.setPen(QPen(border_c, 1.0))
         painter.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), 10, 10)
 
         # Cyber corner brackets
@@ -317,10 +336,11 @@ class ScanLaserWidget(QWidget):
 
         if not self._done:
             y = 14.0 + self._pos * (h - 28.0)
+            r, g, b, a = self._theme.laser_mid_rgba
             grad = QLinearGradient(20, y, w - 20, y)
-            grad.setColorAt(0.0, QColor(167, 139, 250, 0))
-            grad.setColorAt(0.5, QColor(236, 72, 153, 230))
-            grad.setColorAt(1.0, QColor(167, 139, 250, 0))
+            grad.setColorAt(0.0, QColor(r, g, b, 0))
+            grad.setColorAt(0.5, QColor(r, g, b, a))
+            grad.setColorAt(1.0, QColor(r, g, b, 0))
             painter.setPen(QPen(QBrush(grad), 2.5))
             painter.drawLine(QPointF(20, y), QPointF(w - 20, y))
         else:

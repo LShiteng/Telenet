@@ -34,6 +34,7 @@ from src.core.bootstrap import (
 )
 from src.core.orchestrator import RecordingOrchestrator
 from src.recorder.obs_provisioner import OBSProvisioner
+from src.ui.theme import THEMES
 
 
 class _TestRecordBridge(QObject):
@@ -48,6 +49,8 @@ class _BootstrapBridge(QObject):
 
 
 class SettingsPage(QWidget):
+    theme_changed = Signal(str)
+
     def __init__(
         self, orchestrator: RecordingOrchestrator, parent: QWidget | None = None
     ) -> None:
@@ -91,6 +94,12 @@ class SettingsPage(QWidget):
 
         form = QFormLayout()
         form.setSpacing(10)
+
+        self.theme_combo = QComboBox()
+        for tid, spec in THEMES.items():
+            self.theme_combo.addItem(spec.name, tid)
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
+        form.addRow("界面配色主题：", self.theme_combo)
 
         out_row = QHBoxLayout()
         self.output_dir_edit = QLineEdit()
@@ -216,9 +225,8 @@ class SettingsPage(QWidget):
 
         self.diag_label = QLabel("正在检测环境...")
         self.diag_label.setWordWrap(True)
-        self.diag_label.setStyleSheet(
-            "background-color: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 10px;"
-        )
+        self.diag_label.setObjectName("Card")
+        self.diag_label.setStyleSheet("padding: 10px;")
         r_layout.addWidget(self.diag_label)
 
         btn_row = QHBoxLayout()
@@ -270,6 +278,7 @@ class SettingsPage(QWidget):
 
     def load_from_settings(self) -> None:
         s = self.orchestrator.settings
+        self.set_theme_selection(s.ui_theme)
         self.output_dir_edit.setText(s.output_dir)
         self.auto_watch_cb.setChecked(s.auto_watch_enabled)
         self.watch_wemeet_cb.setChecked(s.watch_wemeet)
@@ -302,6 +311,18 @@ class SettingsPage(QWidget):
         self.obs_port_spin.setValue(s.obs_ws_port)
         self.ffmpeg_exe_edit.setText(s.ffmpeg_exe)
 
+    def set_theme_selection(self, theme_id: str) -> None:
+        idx = self.theme_combo.findData(theme_id)
+        if idx >= 0 and idx != self.theme_combo.currentIndex():
+            self.theme_combo.blockSignals(True)
+            self.theme_combo.setCurrentIndex(idx)
+            self.theme_combo.blockSignals(False)
+
+    def _on_theme_combo_changed(self) -> None:
+        tid = str(self.theme_combo.currentData() or "")
+        if tid:
+            self.theme_changed.emit(tid)
+
     def _browse_output_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
             self, "选择本地录屏保存目录", self.output_dir_edit.text()
@@ -313,6 +334,7 @@ class SettingsPage(QWidget):
         updated = replace(
             self.orchestrator.settings,
             output_dir=self.output_dir_edit.text().strip() or r"D:\WeMeetRecordings",
+            ui_theme=str(self.theme_combo.currentData() or "nebula_violet"),
             auto_watch_enabled=self.auto_watch_cb.isChecked(),
             watch_wemeet=self.watch_wemeet_cb.isChecked(),
             watch_zoom=self.watch_zoom_cb.isChecked(),

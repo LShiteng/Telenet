@@ -8,7 +8,7 @@ from collections.abc import Callable
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
 
-from src.ui.theme import build_app_icon
+from src.ui.theme import ThemeSpec, build_app_icon
 
 
 class SystemTrayController:
@@ -22,9 +22,11 @@ class SystemTrayController:
         on_open_folder: Callable[[], None],
         on_quit: Callable[[], None],
         initial_watch_enabled: bool = True,
+        theme: ThemeSpec | None = None,
     ) -> None:
-        self.icon_idle = build_app_icon(recording=False)
-        self.icon_recording = build_app_icon(recording=True)
+        self._is_recording = False
+        self.icon_idle = build_app_icon(recording=False, theme=theme)
+        self.icon_recording = build_app_icon(recording=True, theme=theme)
 
         self.tray = QSystemTrayIcon(self.icon_idle, parent)
         self.tray.setToolTip("腾讯会议自动录屏助手 - 空闲")
@@ -64,7 +66,13 @@ class SystemTrayController:
         )
         self.tray.show()
 
+    def set_theme(self, theme: ThemeSpec) -> None:
+        self.icon_idle = build_app_icon(recording=False, theme=theme)
+        self.icon_recording = build_app_icon(recording=True, theme=theme)
+        self.tray.setIcon(self.icon_recording if self._is_recording else self.icon_idle)
+
     def set_recording_state(self, is_recording: bool, detail: str = "") -> None:
+        self._is_recording = is_recording
         self.tray.setIcon(self.icon_recording if is_recording else self.icon_idle)
         self.stop_action.setEnabled(is_recording)
         self.tray.setToolTip(

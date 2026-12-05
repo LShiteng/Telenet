@@ -15,7 +15,7 @@ from src.core.orchestrator import RecordingOrchestrator
 from src.storage.config import LOGS_DIR, SettingsManager
 from src.storage.database import Database
 from src.ui.main_window import MainWindow
-from src.ui.theme import APP_QSS
+from src.ui.theme import build_qss, get_theme
 
 MUTEX_NAME = "Local\\WeMeetAutoRecorder_SingleInstance_v1"
 
@@ -53,9 +53,10 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("WeMeetAutoRecorder")
     app.setQuitOnLastWindowClosed(False)
-    app.setStyleSheet(APP_QSS)
 
     settings_manager = SettingsManager()
+    initial_settings = settings_manager.load()
+    app.setStyleSheet(build_qss(get_theme(initial_settings.ui_theme)))
     db = Database()
     orchestrator = RecordingOrchestrator(
         settings_manager=settings_manager,
