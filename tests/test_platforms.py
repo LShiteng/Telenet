@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from src.core.orchestrator import RecorderState, RecordingOrchestrator
+from src.platforms.google_meet import is_google_meet_room_title
 from src.platforms.parser import parse_meeting_input
 from src.storage.config import AppSettings, SettingsManager
 from src.storage.database import Database
@@ -52,6 +53,13 @@ def test_parse_meeting_inputs_across_all_platforms():
     wm = parse_meeting_input("846 704 395")
     assert wm.platform == "wemeet"
     assert wm.meeting_code == "846704395"
+
+    ok, code = is_google_meet_room_title("Meet - abc-defg-hij - Google Chrome")
+    assert ok is True and code == "abc-defg-hij"
+    ok2, code2 = is_google_meet_room_title("Meet - Weekly Design Sync")
+    assert ok2 is True and code2 == ""
+    ok3, _ = is_google_meet_room_title("Google Meet - Online Video Calls")
+    assert ok3 is False
 
 
 class _StubDetector:

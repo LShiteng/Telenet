@@ -114,12 +114,12 @@ def detect_zoom_exe() -> str:
 
 
 def detect_meet_browser_exe() -> str:
-    """Locate Edge (preferred for audio isolation from daily Chrome) or Chrome for Google Meet."""
+    """Locate local Chrome (preferred to reuse existing Google account) or Edge for Google Meet."""
     candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ]
     for path in candidates:
         if Path(path).is_file():
@@ -132,6 +132,7 @@ class AppSettings:
     wemeet_exe: str = field(default_factory=detect_wemeet_exe)
     zoom_exe: str = field(default_factory=detect_zoom_exe)
     meet_browser_exe: str = field(default_factory=detect_meet_browser_exe)
+    meet_browser_mode: str = "system_browser"  # "system_browser" (reuse Chrome/Edge Google login) | "isolated_browser"
     meet_cdp_port: int = 9229
     obs_exe: str = field(default_factory=detect_obs_exe)
     ffmpeg_exe: str = field(default_factory=detect_ffmpeg_exe)

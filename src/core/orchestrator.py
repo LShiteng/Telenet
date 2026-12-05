@@ -105,10 +105,12 @@ class RecordingOrchestrator(QObject):
             self.settings.zoom_exe, detector=self.zoom_detector
         )
         self.google_meet_detector = google_meet_detector or GoogleMeetDetector(
-            cdp_port=self.settings.meet_cdp_port
+            browser_mode=self.settings.meet_browser_mode,
+            cdp_port=self.settings.meet_cdp_port,
         )
         self.google_meet = google_meet_ctrl or GoogleMeetController(
             self.settings.meet_browser_exe,
+            browser_mode=self.settings.meet_browser_mode,
             cdp_port=self.settings.meet_cdp_port,
             detector=self.google_meet_detector,
         )
@@ -182,7 +184,9 @@ class RecordingOrchestrator(QObject):
         self.wemeet.wemeet_exe = new_settings.wemeet_exe
         self.zoom.zoom_exe = new_settings.zoom_exe
         self.google_meet.browser_exe = new_settings.meet_browser_exe
+        self.google_meet.browser_mode = new_settings.meet_browser_mode
         self.google_meet.cdp_port = new_settings.meet_cdp_port
+        self.google_meet_detector.browser_mode = new_settings.meet_browser_mode
         self.google_meet_detector.cdp_port = new_settings.meet_cdp_port
         self.obs.update_settings(new_settings)
         self.reload_scheduler()

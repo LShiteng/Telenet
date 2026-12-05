@@ -176,11 +176,11 @@ class AccountsPage(QWidget):
         m_layout.setContentsMargins(16, 12, 16, 12)
 
         m_left = QVBoxLayout()
-        m_title = QLabel("Google Meet（独立浏览器持久化登录） & Zoom 桌面端")
+        m_title = QLabel("Google Meet（直接复用本机浏览器谷歌账号） & Zoom 桌面端")
         m_title.setObjectName("SectionTitle")
         m_desc = QLabel(
-            "Google Meet 使用独立的 Edge/Chrome 应用窗口及专属用户目录，与日常浏览器完全隔离（0 串音）；"
-            "首次登录一次 Google 账号即永久复用。Zoom 直接复用本机 Zoom 客户端登录态。"
+            "Google Meet 默认直接调用你本机 Chrome/Edge 已登录的谷歌账号并以独立无标签栏窗口打开（无需重复登录）；"
+            "平时在 Chrome 里直接进 Google Meet 会议也会自动监听录屏。Zoom 直接复用本机客户端登录态。"
         )
         m_desc.setWordWrap(True)
         m_desc.setObjectName("MutedLabel")
@@ -188,7 +188,7 @@ class AccountsPage(QWidget):
         m_left.addWidget(m_desc)
         m_layout.addLayout(m_left, 1)
 
-        g_login_btn = QPushButton("打开 Google 登录窗口")
+        g_login_btn = QPushButton("打开 Google Meet 确认账号")
         g_login_btn.setObjectName("GhostButton")
         g_login_btn.clicked.connect(self._on_open_google_login)
         m_layout.addWidget(g_login_btn)

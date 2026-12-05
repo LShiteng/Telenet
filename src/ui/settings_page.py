@@ -170,8 +170,17 @@ class SettingsPage(QWidget):
         self.zoom_exe_edit.setPlaceholderText("可选：未安装 Zoom 可留空")
         form.addRow("Zoom 客户端路径：", self.zoom_exe_edit)
 
+        self.meet_mode_combo = QComboBox()
+        self.meet_mode_combo.addItem(
+            "复用本机 Chrome/Edge 已登录谷歌账号（默认，零二次登录）", "system_browser"
+        )
+        self.meet_mode_combo.addItem(
+            "独立隔离浏览器目录（需登一次 Google，0 串音 + CDP 自动点加入）", "isolated_browser"
+        )
+        form.addRow("Google Meet 模式：", self.meet_mode_combo)
+
         self.meet_browser_edit = QLineEdit()
-        self.meet_browser_edit.setPlaceholderText("推荐使用 Edge/Chrome（独立配置文件防串音）")
+        self.meet_browser_edit.setPlaceholderText("默认使用本机 Chrome（复用已有谷歌登录态）")
         form.addRow("Google Meet 浏览器：", self.meet_browser_edit)
 
         self.obs_exe_edit = QLineEdit()
@@ -285,6 +294,9 @@ class SettingsPage(QWidget):
         self.tray_close_cb.setChecked(s.minimize_to_tray_on_close)
         self.wemeet_exe_edit.setText(s.wemeet_exe)
         self.zoom_exe_edit.setText(s.zoom_exe)
+        gm_idx = self.meet_mode_combo.findData(s.meet_browser_mode)
+        if gm_idx >= 0:
+            self.meet_mode_combo.setCurrentIndex(gm_idx)
         self.meet_browser_edit.setText(s.meet_browser_exe)
         self.obs_exe_edit.setText(s.obs_exe)
         self.obs_port_spin.setValue(s.obs_ws_port)
@@ -319,6 +331,7 @@ class SettingsPage(QWidget):
             minimize_to_tray_on_close=self.tray_close_cb.isChecked(),
             wemeet_exe=self.wemeet_exe_edit.text().strip(),
             zoom_exe=self.zoom_exe_edit.text().strip(),
+            meet_browser_mode=str(self.meet_mode_combo.currentData()),
             meet_browser_exe=self.meet_browser_edit.text().strip(),
             obs_exe=self.obs_exe_edit.text().strip(),
             obs_ws_port=self.obs_port_spin.value(),
