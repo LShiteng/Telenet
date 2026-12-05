@@ -88,7 +88,7 @@ class MainWindow(QMainWindow):
         )
         sub = QLabel("MULTI-PLATFORM · v0.4")
         sub.setStyleSheet(
-            "font-size: 10px; font-weight: 700; color: #22d3ee; letter-spacing: 1.2px;"
+            "font-size: 10px; font-weight: 700; color: #a78bfa; letter-spacing: 1.2px;"
         )
         brand_text_col.addWidget(brand)
         brand_text_col.addWidget(sub)
@@ -97,7 +97,7 @@ class MainWindow(QMainWindow):
 
         divider = QFrame()
         divider.setFixedHeight(1)
-        divider.setStyleSheet("background-color: rgba(56, 189, 248, 0.16); margin: 6px 0;")
+        divider.setStyleSheet("background-color: rgba(167, 139, 250, 0.18); margin: 6px 0;")
         sb_layout.addWidget(divider)
 
         self.nav_buttons: list[QPushButton] = []
@@ -127,7 +127,7 @@ class MainWindow(QMainWindow):
 
         t_hdr = QLabel("SYSTEM TELEMETRY")
         t_hdr.setStyleSheet(
-            "font-size: 10px; font-weight: 700; color: #7dd3fc; letter-spacing: 1.2px;"
+            "font-size: 10px; font-weight: 700; color: #ddd6fe; letter-spacing: 1.2px;"
         )
         t_layout.addWidget(t_hdr)
 
@@ -170,7 +170,7 @@ class MainWindow(QMainWindow):
         tb_layout.setContentsMargins(20, 8, 20, 8)
         tb_layout.setSpacing(12)
 
-        self.state_dot = PulsingDot("#22d3ee")
+        self.state_dot = PulsingDot("#a78bfa")
         tb_layout.addWidget(self.state_dot)
 
         self.state_badge = QLabel("待机就绪")
@@ -270,8 +270,8 @@ class MainWindow(QMainWindow):
         self.log_box.setFixedHeight(140)
         self.log_box.setVisible(False)
         self.log_box.setStyleSheet(
-            "background-color: #030712; color: #7dd3fc; "
-            "border-top: 1px solid rgba(34, 211, 238, 0.25); "
+            "background-color: #07070b; color: #c4b5fd; "
+            "border-top: 1px solid rgba(167, 139, 250, 0.25); "
             "border-radius: 0px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px;"
         )
         right_v.addWidget(self.log_box)
@@ -412,11 +412,11 @@ class MainWindow(QMainWindow):
                 "border: 1px solid rgba(251, 113, 133, 0.55); color: #fecdd3;"
             )
         else:
-            self.state_dot.set_color("#22d3ee")
+            self.state_dot.set_color("#a78bfa")
             self.state_badge.setStyleSheet(
                 "padding: 5px 12px; border-radius: 14px; font-weight: 600; "
-                "background-color: rgba(14, 165, 233, 0.14); "
-                "border: 1px solid rgba(56, 189, 248, 0.35); color: #7dd3fc;"
+                "background-color: rgba(139, 92, 246, 0.16); "
+                "border: 1px solid rgba(167, 139, 250, 0.38); color: #ddd6fe;"
             )
             self.timer_label.setText("")
 

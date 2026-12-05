@@ -90,9 +90,9 @@ class QRLoginDialog(QDialog):
         c_layout.setSpacing(6)
 
         st_row = QHBoxLayout()
-        self.dot = PulsingDot("#22d3ee")
+        self.dot = PulsingDot("#a78bfa")
         self.status_title = QLabel("正在唤起腾讯会议扫码登录窗口...")
-        self.status_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #7dd3fc;")
+        self.status_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #ddd6fe;")
         st_row.addWidget(self.dot)
         st_row.addWidget(self.status_title, 1)
         c_layout.addLayout(st_row)
@@ -151,10 +151,10 @@ class QRLoginDialog(QDialog):
             self.status_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #fbbf24;")
         elif snap.state == WeMeetClientState.NOT_RUNNING:
             self._saw_logged_out = True
-            self.dot.set_color("#22d3ee")
+            self.dot.set_color("#a78bfa")
             self.scanner.set_done(False)
             self.status_title.setText("正在启动腾讯会议客户端...")
-            self.status_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #7dd3fc;")
+            self.status_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #ddd6fe;")
         elif snap.state in (
             WeMeetClientState.LOGGED_IN_IDLE,
             WeMeetClientState.IN_MEETING,

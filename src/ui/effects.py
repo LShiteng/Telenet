@@ -59,8 +59,8 @@ class TechOrbWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         cx, cy = self.width() / 2.0, self.height() / 2.0
-        primary = QColor("#fb7185") if self._recording else QColor("#22d3ee")
-        secondary = QColor("#e11d48") if self._recording else QColor("#6366f1")
+        primary = QColor("#fb7185") if self._recording else QColor("#a78bfa")
+        secondary = QColor("#e11d48") if self._recording else QColor("#ec4899")
 
         # Outer breathing halo
         halo_alpha = int(45 + 35 * (0.5 + 0.5 * math.sin(self._pulse)))
@@ -108,7 +108,7 @@ class TechOrbWidget(QWidget):
 class PulsingDot(QWidget):
     """Breathing neon status LED dot."""
 
-    def __init__(self, color: str = "#22d3ee", parent: QWidget | None = None) -> None:
+    def __init__(self, color: str = "#a78bfa", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFixedSize(16, 16)
         self._color = QColor(color)
@@ -232,13 +232,13 @@ class AnimatedSwitch(QAbstractButton):
 
         if self._offset > 0.05:
             grad = QLinearGradient(0, y0, track_w, y0)
-            grad.setColorAt(0.0, QColor("#06b6d4"))
-            grad.setColorAt(1.0, QColor("#3b82f6"))
+            grad.setColorAt(0.0, QColor("#8b5cf6"))
+            grad.setColorAt(1.0, QColor("#ec4899"))
             painter.setBrush(QBrush(grad))
-            painter.setPen(QPen(QColor("#22d3ee"), 1.0))
+            painter.setPen(QPen(QColor("#c4b5fd"), 1.0))
         else:
-            painter.setBrush(QColor("#1e293b"))
-            painter.setPen(QPen(QColor("#334155"), 1.0))
+            painter.setBrush(QColor("#272732"))
+            painter.setPen(QPen(QColor("#3f3f4e"), 1.0))
         painter.drawRoundedRect(track_rect, track_h / 2.0, track_h / 2.0)
 
         knob_d = 16.0
@@ -293,9 +293,9 @@ class ScanLaserWidget(QWidget):
         w, h = float(self.width()), float(self.height())
 
         # Dark glass frame
-        painter.setBrush(QColor("#070d1d"))
-        accent = QColor("#4ade80") if self._done else QColor("#22d3ee")
-        painter.setPen(QPen(QColor(34, 211, 238, 60) if not self._done else QColor(74, 222, 128, 120), 1.0))
+        painter.setBrush(QColor("#0a0a10"))
+        accent = QColor("#34d399") if self._done else QColor("#a78bfa")
+        painter.setPen(QPen(QColor(167, 139, 250, 70) if not self._done else QColor(52, 211, 153, 130), 1.0))
         painter.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), 10, 10)
 
         # Cyber corner brackets
@@ -318,13 +318,13 @@ class ScanLaserWidget(QWidget):
         if not self._done:
             y = 14.0 + self._pos * (h - 28.0)
             grad = QLinearGradient(20, y, w - 20, y)
-            grad.setColorAt(0.0, QColor(34, 211, 238, 0))
-            grad.setColorAt(0.5, QColor(34, 211, 238, 220))
-            grad.setColorAt(1.0, QColor(34, 211, 238, 0))
+            grad.setColorAt(0.0, QColor(167, 139, 250, 0))
+            grad.setColorAt(0.5, QColor(236, 72, 153, 230))
+            grad.setColorAt(1.0, QColor(167, 139, 250, 0))
             painter.setPen(QPen(QBrush(grad), 2.5))
             painter.drawLine(QPointF(20, y), QPointF(w - 20, y))
         else:
-            painter.setPen(QColor("#4ade80"))
+            painter.setPen(QColor("#34d399"))
             painter.drawText(
                 QRectF(0, 0, w, h),
                 Qt.AlignmentFlag.AlignCenter,
