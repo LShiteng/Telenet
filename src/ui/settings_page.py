@@ -135,8 +135,21 @@ class SettingsPage(QWidget):
         self.capture_combo.addItem("显示器捕获（防黑屏回退方案）", "monitor")
         form.addRow("画面捕获模式：", self.capture_combo)
 
-        self.mic_cb = QCheckBox("同时录制本机默认麦克风声音（默认仅录会议软件进程声音）")
-        form.addRow("音频采集：", self.mic_cb)
+        self.audio_mode_combo = QComboBox()
+        self.audio_mode_combo.addItem(
+            "系统默认桌面音频（100% 稳妥有声，支持全平台，推荐）", "desktop_default"
+        )
+        self.audio_mode_combo.addItem(
+            "进程音频隔离（仅录会议软件，防其他软件串音）", "app_isolated"
+        )
+        self.audio_mode_combo.addItem(
+            "只录不放（通过下方选定的虚拟/闲置设备录音）", "silent_device"
+        )
+        self.audio_mode_combo.currentIndexChanged.connect(self._on_audio_mode_combo_changed)
+        form.addRow("声音捕获模式：", self.audio_mode_combo)
+
+        self.mic_cb = QCheckBox("同时录制本机默认麦克风声音")
+        form.addRow("麦克风采集：", self.mic_cb)
 
         self.silent_record_cb = QCheckBox(
             "只录不放（静默录屏：耳机不播放会议声，通过虚拟/闲置音频设备正常录进 MP4）"
@@ -317,9 +330,7 @@ class SettingsPage(QWidget):
         if idx >= 0:
             self.capture_combo.setCurrentIndex(idx)
         self.mic_cb.setChecked(s.record_microphone)
-        self.silent_record_cb.blockSignals(True)
-        self.silent_record_cb.setChecked(s.silent_record_mode)
-        self.silent_record_cb.blockSignals(False)
+        self.sync_audio_mode_ui()
         self.silent_device_combo.clear()
         if s.silent_audio_device_id:
             self.silent_device_combo.addItem(
@@ -365,6 +376,29 @@ class SettingsPage(QWidget):
         if tid:
             self.theme_changed.emit(tid)
 
+    def sync_audio_mode_ui(self) -> None:
+        s = self.orchestrator.settings
+        mode = (
+            "silent_device"
+            if (s.silent_record_mode and s.silent_audio_device_id)
+            else s.audio_capture_mode
+        )
+        self.audio_mode_combo.blockSignals(True)
+        idx = self.audio_mode_combo.findData(mode)
+        if idx >= 0:
+            self.audio_mode_combo.setCurrentIndex(idx)
+        self.audio_mode_combo.blockSignals(False)
+
+        self.silent_record_cb.blockSignals(True)
+        self.silent_record_cb.setChecked(bool(s.silent_record_mode))
+        self.silent_record_cb.blockSignals(False)
+
+    def _on_audio_mode_combo_changed(self) -> None:
+        mode = str(self.audio_mode_combo.currentData() or "desktop_default")
+        self.silent_record_cb.blockSignals(True)
+        self.silent_record_cb.setChecked(mode == "silent_device")
+        self.silent_record_cb.blockSignals(False)
+
     def _browse_output_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
             self, "选择本地录屏保存目录", self.output_dir_edit.text()
@@ -373,6 +407,21 @@ class SettingsPage(QWidget):
             self.output_dir_edit.setText(chosen)
 
     def _on_save(self) -> None:
+        chosen_audio_mode = str(self.audio_mode_combo.currentData() or "desktop_default")
+        chosen_silent_dev = str(self.silent_device_combo.currentData() or "")
+        silent_enabled = self.silent_record_cb.isChecked() or chosen_audio_mode == "silent_device"
+        if silent_enabled and not chosen_silent_dev:
+            QMessageBox.warning(
+                self,
+                "未选择静默音频设备",
+                "“只录不放”模式需要先在“静默输出设备”中选择虚拟声卡（如 VB-Cable）或闲置设备。\n"
+                "已自动切换为“系统默认桌面音频”以确保录屏有声音。",
+            )
+            silent_enabled = False
+            chosen_audio_mode = "desktop_default"
+        elif silent_enabled:
+            chosen_audio_mode = "silent_device"
+
         updated = replace(
             self.orchestrator.settings,
             output_dir=self.output_dir_edit.text().strip() or r"D:\WeMeetRecordings",
@@ -382,11 +431,12 @@ class SettingsPage(QWidget):
             watch_zoom=self.watch_zoom_cb.isChecked(),
             watch_google_meet=self.watch_gmeet_cb.isChecked(),
             capture_mode=str(self.capture_combo.currentData()),
+            audio_capture_mode=chosen_audio_mode,
             record_microphone=self.mic_cb.isChecked(),
-            silent_record_mode=self.silent_record_cb.isChecked(),
-            silent_audio_device_id=str(self.silent_device_combo.currentData() or ""),
+            silent_record_mode=silent_enabled,
+            silent_audio_device_id=chosen_silent_dev,
             silent_audio_device_name=self.silent_device_combo.currentText()
-            if self.silent_device_combo.currentData()
+            if chosen_silent_dev
             else "",
             obs_encoder=str(self.encoder_combo.currentData()),
             prefer_nvenc=str(self.encoder_combo.currentData()) in ("auto", "jim_nvenc"),
@@ -407,6 +457,7 @@ class SettingsPage(QWidget):
             ffmpeg_exe=self.ffmpeg_exe_edit.text().strip(),
         )
         self.orchestrator.apply_settings(updated)
+        self.sync_audio_mode_ui()
         self.refresh_diagnostics()
         QMessageBox.information(self, "已保存", "设置已保存。如修改了编码/画质，建议重新点击“一键初始化 OBS 隔离环境”。")
 

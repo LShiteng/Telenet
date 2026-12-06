@@ -91,7 +91,7 @@ class MainWindow(QMainWindow):
         self.brand_label.setStyleSheet(
             "font-size: 16px; font-weight: 800; letter-spacing: 1px;"
         )
-        self.sub_label = QLabel("MULTI-PLATFORM · v0.5.1")
+        self.sub_label = QLabel("MULTI-PLATFORM · v0.5.2")
         self.sub_label.setStyleSheet(
             f"font-size: 10px; font-weight: 700; color: {self._theme.accent}; letter-spacing: 1.2px;"
         )
@@ -501,7 +501,12 @@ class MainWindow(QMainWindow):
             self.settings_page.silent_record_cb.setChecked(enabled)
             self.settings_page.silent_record_cb.blockSignals(False)
         self.orchestrator.settings.silent_record_mode = enabled
-        self.orchestrator.settings_manager.save(self.orchestrator.settings)
+        if enabled:
+            self.orchestrator.settings.audio_capture_mode = "silent_device"
+        elif self.orchestrator.settings.audio_capture_mode == "silent_device":
+            self.orchestrator.settings.audio_capture_mode = "desktop_default"
+        self.orchestrator.apply_settings(self.orchestrator.settings)
+        self.settings_page.sync_audio_mode_ui()
 
     def _on_accounts_updated(self) -> None:
         self._refresh_session_badge()

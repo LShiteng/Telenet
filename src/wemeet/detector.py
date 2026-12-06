@@ -68,6 +68,21 @@ ENDED_KEYWORDS = (
     "Meeting has ended",
     "removed from the meeting",
 )
+IGNORED_NON_MEETING_TITLES = (
+    "元宝纪要",
+    "会议纪要",
+    "AI小助手",
+    "设置",
+    "关于腾讯会议",
+    "历史会议",
+    "录制文件",
+)
+
+
+def is_ignored_non_meeting_window(win: WindowInfo) -> bool:
+    """Return True for WeMeet side dialogs/summary panels that are not meeting rooms."""
+    title = (win.title or "").strip()
+    return any(tok in title for tok in IGNORED_NON_MEETING_TITLES)
 
 
 class WeMeetClientState(str, Enum):
@@ -283,6 +298,8 @@ class WeMeetDetector:
         ended_detected = False
 
         for win in windows:
+            if is_ignored_non_meeting_window(win):
+                continue
             texts = [win.title]
             if self.enable_uia and not win.is_minimized:
                 texts.extend(_collect_uia_names(win.hwnd))
@@ -343,7 +360,12 @@ class WeMeetDetector:
         # 2. Multi-window nxui heuristic: when two+ large visible WeMeet windows coexist
         #    (lobby + separate meeting room window), the largest one >= 760x500 is typically the meeting room
         large_visible = [
-            w for w in windows if not w.is_minimized and w.width >= 760 and w.height >= 500
+            w
+            for w in windows
+            if not w.is_minimized
+            and w.width >= 760
+            and w.height >= 500
+            and not is_ignored_non_meeting_window(w)
         ]
         if len(large_visible) >= 2:
             large_visible.sort(key=lambda w: w.area, reverse=True)

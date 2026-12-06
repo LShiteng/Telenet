@@ -959,6 +959,16 @@ class RecordingOrchestrator(QObject):
         height: int = 720,
     ) -> tuple[bytes, str]:
         """Bind OBS preview source according to mode and return (png_bytes, source_desc)."""
+        if self.state == RecorderState.RECORDING and target_mode == "auto":
+            sess = self.active_session
+            desc = (
+                f"正在录制：{sess.last_bound_title or sess.recording.title}"
+                if sess is not None
+                else "正在录制当前会议画面"
+            )
+            png = self.obs.capture_preview_png(width=width, height=height)
+            return png, desc
+
         snap = self.detector.inspect()
         if target_mode == "monitor":
             orig_mode = self.settings.capture_mode
