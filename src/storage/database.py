@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -72,6 +73,14 @@ class RecordingRecord:
     mp4_path: str = ""
     status: str = "recording"  # "recording" | "remuxing" | "completed" | "failed"
     error_message: str = ""
+    bookmarks_json: str = "[]"
+
+    def get_bookmarks(self) -> list[dict[str, object]]:
+        try:
+            data = json.loads(self.bookmarks_json or "[]")
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
 
 
 SCHEMA_SQL = """
@@ -147,6 +156,7 @@ class Database:
             self._ensure_column(conn, "meeting_tasks", "platform", "TEXT NOT NULL DEFAULT 'wemeet'")
             self._ensure_column(conn, "meeting_tasks", "meeting_url", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "recordings", "platform", "TEXT NOT NULL DEFAULT 'wemeet'")
+            self._ensure_column(conn, "recordings", "bookmarks_json", "TEXT NOT NULL DEFAULT '[]'")
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
@@ -357,6 +367,89 @@ class Database:
             ).fetchone()
         return self._row_to_task(row)
 
+    def update_task(
+        self,
+        task_id: int,
+        *,
+        title: str,
+        meeting_code: str,
+        meeting_password: str | None = None,
+        platform: str = "wemeet",
+        meeting_url: str = "",
+        account_id: int | None = None,
+        trigger_type: str = "once",
+        start_time: str = "",
+        weekday: int | None = None,
+        max_duration_minutes: int = 120,
+        mute_mic: bool = True,
+        disable_camera: bool = True,
+        auto_leave_on_end: bool = True,
+    ) -> MeetingTask | None:
+        clean_code = (
+            "".join(ch for ch in meeting_code if ch.isdigit())
+            if platform in ("wemeet", "zoom")
+            else meeting_code.strip()
+        )
+        with self._lock, self._connect() as conn:
+            if meeting_password is not None:
+                pwd_enc = encrypt_secret(meeting_password) if meeting_password else ""
+                conn.execute(
+                    """
+                    UPDATE meeting_tasks
+                    SET title = ?, meeting_code = ?, meeting_password_enc = ?, platform = ?,
+                        meeting_url = ?, account_id = ?, trigger_type = ?, start_time = ?,
+                        weekday = ?, max_duration_minutes = ?, mute_mic = ?, disable_camera = ?,
+                        auto_leave_on_end = ?, status = 'pending', last_error = ''
+                    WHERE id = ?
+                    """,
+                    (
+                        title.strip() or f"会议_{clean_code}",
+                        clean_code,
+                        pwd_enc,
+                        platform,
+                        meeting_url.strip(),
+                        account_id,
+                        trigger_type,
+                        start_time,
+                        weekday,
+                        max_duration_minutes,
+                        1 if mute_mic else 0,
+                        1 if disable_camera else 0,
+                        1 if auto_leave_on_end else 0,
+                        task_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE meeting_tasks
+                    SET title = ?, meeting_code = ?, platform = ?, meeting_url = ?,
+                        account_id = ?, trigger_type = ?, start_time = ?, weekday = ?,
+                        max_duration_minutes = ?, mute_mic = ?, disable_camera = ?,
+                        auto_leave_on_end = ?, status = 'pending', last_error = ''
+                    WHERE id = ?
+                    """,
+                    (
+                        title.strip() or f"会议_{clean_code}",
+                        clean_code,
+                        platform,
+                        meeting_url.strip(),
+                        account_id,
+                        trigger_type,
+                        start_time,
+                        weekday,
+                        max_duration_minutes,
+                        1 if mute_mic else 0,
+                        1 if disable_camera else 0,
+                        1 if auto_leave_on_end else 0,
+                        task_id,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM meeting_tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+        return self._row_to_task(row) if row else None
+
     def update_task_status(
         self, task_id: int, status: str, last_error: str = ""
     ) -> None:
@@ -408,26 +501,74 @@ class Database:
         duration_seconds: float = 0.0,
         file_size_bytes: int = 0,
         error_message: str = "",
+        bookmarks_json: str | None = None,
     ) -> None:
         with self._lock, self._connect() as conn:
+            if bookmarks_json is not None:
+                conn.execute(
+                    """
+                    UPDATE recordings
+                    SET ended_at = ?, status = ?, raw_mkv_path = ?, mp4_path = ?,
+                        duration_seconds = ?, file_size_bytes = ?, error_message = ?,
+                        bookmarks_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        utc_now_iso(),
+                        status,
+                        raw_mkv_path,
+                        mp4_path,
+                        duration_seconds,
+                        file_size_bytes,
+                        error_message,
+                        bookmarks_json,
+                        recording_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE recordings
+                    SET ended_at = ?, status = ?, raw_mkv_path = ?, mp4_path = ?,
+                        duration_seconds = ?, file_size_bytes = ?, error_message = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        utc_now_iso(),
+                        status,
+                        raw_mkv_path,
+                        mp4_path,
+                        duration_seconds,
+                        file_size_bytes,
+                        error_message,
+                        recording_id,
+                    ),
+                )
+
+    def update_recording_bookmarks(
+        self, recording_id: int, bookmarks: list[dict[str, object]]
+    ) -> None:
+        payload = json.dumps(bookmarks, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
             conn.execute(
-                """
-                UPDATE recordings
-                SET ended_at = ?, status = ?, raw_mkv_path = ?, mp4_path = ?,
-                    duration_seconds = ?, file_size_bytes = ?, error_message = ?
-                WHERE id = ?
-                """,
-                (
-                    utc_now_iso(),
-                    status,
-                    raw_mkv_path,
-                    mp4_path,
-                    duration_seconds,
-                    file_size_bytes,
-                    error_message,
-                    recording_id,
-                ),
+                "UPDATE recordings SET bookmarks_json = ? WHERE id = ?",
+                (payload, recording_id),
             )
+
+    def rename_recording(
+        self, recording_id: int, new_title: str, new_mp4_path: str | None = None
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            if new_mp4_path is not None:
+                conn.execute(
+                    "UPDATE recordings SET title = ?, mp4_path = ? WHERE id = ?",
+                    (new_title.strip(), new_mp4_path, recording_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE recordings SET title = ? WHERE id = ?",
+                    (new_title.strip(), recording_id),
+                )
 
     def list_recordings(self) -> list[RecordingRecord]:
         with self._lock, self._connect() as conn:
@@ -497,4 +638,5 @@ class Database:
             mp4_path=row["mp4_path"],
             status=row["status"],
             error_message=row["error_message"],
+            bookmarks_json=row["bookmarks_json"] if "bookmarks_json" in keys else "[]",
         )

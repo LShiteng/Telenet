@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -22,6 +23,12 @@ from PySide6.QtWidgets import (
 
 from src.core.bootstrap import inspect_bootstrap_status
 from src.core.orchestrator import RecorderState, RecordingOrchestrator
+from src.core.sys_integration import (
+    HOTKEY_BOOKMARK,
+    HOTKEY_TOGGLE_RECORD,
+    HOTKEY_TOGGLE_WINDOW,
+    GlobalHotkeyManager,
+)
 from src.storage.database import Database
 from src.ui.accounts_page import AccountsPage
 from src.ui.effects import (
@@ -30,7 +37,9 @@ from src.ui.effects import (
     LiveWaveBar,
     PulsingDot,
     TechOrbWidget,
+    ToastOverlay,
 )
+from src.ui.floating_hud import FloatingHudWidget
 from src.ui.preview_page import PreviewPage
 from src.ui.qr_login_dialog import QRLoginDialog
 from src.ui.recordings_page import RecordingsPage
@@ -50,17 +59,26 @@ class MainWindow(QMainWindow):
         self._qr_dialog: QRLoginDialog | None = None
         self._theme: ThemeSpec = get_theme(self.orchestrator.settings.ui_theme)
         self._is_recording = False
+        self.hotkey_manager = GlobalHotkeyManager()
+        self.floating_hud = FloatingHudWidget()
 
-        self.setWindowTitle("WeMeet AutoRecorder // 多平台智能会议录屏终端 (腾讯会议 · Zoom · Google Meet)")
+        self.setWindowTitle("Telenet AutoRecorder v1.0 // 多平台智能会议自动录屏终端 (腾讯会议 · Zoom · Google Meet)")
         self.setWindowIcon(build_app_icon(recording=False, theme=self._theme))
-        self.resize(1200, 760)
+        self.resize(1220, 770)
         self.setMinimumSize(980, 640)
 
         self._build_ui()
+        self.toast = ToastOverlay(self)
         self._build_tray()
         self._connect_signals()
         self.apply_theme(self._theme.id, persist=False)
         self._refresh_session_badge()
+        self._refresh_next_meeting()
+        self._apply_hotkeys()
+        self._next_timer = QTimer(self)
+        self._next_timer.setInterval(30000)
+        self._next_timer.timeout.connect(self._refresh_next_meeting)
+        self._next_timer.start()
         QTimer.singleShot(1100, self._check_initial_login)
 
     def _build_ui(self) -> None:
@@ -91,7 +109,7 @@ class MainWindow(QMainWindow):
         self.brand_label.setStyleSheet(
             "font-size: 16px; font-weight: 800; letter-spacing: 1px;"
         )
-        self.sub_label = QLabel("MULTI-PLATFORM · v0.5.2")
+        self.sub_label = QLabel("MULTI-PLATFORM · v1.0.0")
         self.sub_label.setStyleSheet(
             f"font-size: 10px; font-weight: 700; color: {self._theme.accent}; letter-spacing: 1.2px;"
         )
@@ -150,6 +168,11 @@ class MainWindow(QMainWindow):
         gpu_lbl.setObjectName("MutedLabel")
         gpu_lbl.setWordWrap(True)
         t_layout.addWidget(gpu_lbl)
+
+        self.next_meeting_label = QLabel("暂无待执行定时会议")
+        self.next_meeting_label.setObjectName("MutedLabel")
+        self.next_meeting_label.setWordWrap(True)
+        t_layout.addWidget(self.next_meeting_label)
 
         sb_layout.addWidget(tele_card)
 
@@ -232,16 +255,31 @@ class MainWindow(QMainWindow):
 
         self.manual_rec_btn = QPushButton("● 立即录屏")
         self.manual_rec_btn.setObjectName("PrimaryButton")
+        self.manual_rec_btn.setToolTip("立即开始录屏 (Ctrl+Alt+R)")
         self.manual_rec_btn.clicked.connect(self.orchestrator.start_manual_recording_now)
         tb_layout.addWidget(self.manual_rec_btn)
 
+        self.bookmark_btn = QPushButton("🔖 标重点")
+        self.bookmark_btn.setObjectName("GhostButton")
+        self.bookmark_btn.setToolTip("标记当前时间戳重点备注 (Ctrl+Alt+M)")
+        self.bookmark_btn.setVisible(False)
+        self.bookmark_btn.clicked.connect(self._on_add_bookmark_prompt)
+        tb_layout.addWidget(self.bookmark_btn)
+
         self.stop_btn = QPushButton("■ 停止录屏")
         self.stop_btn.setObjectName("DangerButton")
+        self.stop_btn.setToolTip("停止录屏并无损转封装 MP4 (Ctrl+Alt+R)")
         self.stop_btn.setVisible(False)
         self.stop_btn.clicked.connect(
             lambda: self.orchestrator.stop_current_recording(leave_meeting=False)
         )
         tb_layout.addWidget(self.stop_btn)
+
+        self.hud_btn = QPushButton("悬浮窗")
+        self.hud_btn.setObjectName("GhostButton")
+        self.hud_btn.setToolTip("显示/隐藏置顶迷你录制悬浮胶囊")
+        self.hud_btn.clicked.connect(self._toggle_floating_hud)
+        tb_layout.addWidget(self.hud_btn)
 
         right_v.addWidget(top_bar)
 
@@ -315,17 +353,32 @@ class MainWindow(QMainWindow):
             ),
             on_open_folder=self._open_output_dir,
             on_quit=self.quit_application,
+            on_start_recording=self.orchestrator.start_manual_recording_now,
+            on_add_bookmark=self._on_quick_bookmark,
+            on_toggle_hud=self._toggle_floating_hud,
+            on_toggle_silent=self._on_silent_toggled,
             initial_watch_enabled=self.orchestrator.settings.auto_watch_enabled,
+            initial_silent_enabled=self.orchestrator.settings.silent_record_mode,
             theme=self._theme,
         )
 
     def _connect_signals(self) -> None:
         self.settings_page.theme_changed.connect(self.apply_theme)
         self.settings_page.silent_mode_changed.connect(self._on_silent_toggled)
+        self.settings_page.settings_saved.connect(self._on_settings_saved)
+        self.tasks_page.toast_requested.connect(self.show_toast)
+        self.recordings_page.toast_requested.connect(self.show_toast)
+        self.floating_hud.bookmark_clicked.connect(self._on_quick_bookmark)
+        self.floating_hud.stop_clicked.connect(
+            lambda: self.orchestrator.stop_current_recording(leave_meeting=False)
+        )
+        self.floating_hud.restore_clicked.connect(self._show_from_tray)
         self.orchestrator.state_changed.connect(self._on_state_changed)
         self.orchestrator.wemeet_status_updated.connect(self._on_wemeet_status)
         self.orchestrator.recording_tick.connect(self._on_recording_tick)
-        self.orchestrator.tasks_updated.connect(self.tasks_page.refresh)
+        self.orchestrator.audio_level_updated.connect(self._on_audio_level)
+        self.orchestrator.bookmark_added.connect(self._on_bookmark_added)
+        self.orchestrator.tasks_updated.connect(self._on_tasks_updated)
         self.orchestrator.accounts_updated.connect(self._on_accounts_updated)
         self.orchestrator.account_verify_finished.connect(
             self.accounts_page.on_verify_finished
@@ -352,6 +405,8 @@ class MainWindow(QMainWindow):
         self.watch_toggle.set_theme(t)
         self.silent_toggle.set_theme(t)
         self.tray.set_theme(t)
+        self.floating_hud.set_theme(t)
+        self.toast.set_theme(t)
         self.setWindowIcon(build_app_icon(recording=self._is_recording, theme=t))
 
         self.sub_label.setStyleSheet(
@@ -507,6 +562,79 @@ class MainWindow(QMainWindow):
             self.orchestrator.settings.audio_capture_mode = "desktop_default"
         self.orchestrator.apply_settings(self.orchestrator.settings)
         self.settings_page.sync_audio_mode_ui()
+        self.tray.set_silent_checked(enabled)
+        self.show_toast(
+            "已开启只录不放（静默录屏）" if enabled else "已切换为正常有声录屏",
+            "info",
+        )
+
+    def show_toast(self, text: str, kind: str = "info") -> None:
+        self.toast.show_message(text, kind=kind)
+
+    def _on_settings_saved(self) -> None:
+        self._apply_hotkeys()
+        self.show_toast("设置已保存并实时生效", "success")
+
+    def _on_tasks_updated(self) -> None:
+        self.tasks_page.refresh()
+        self._refresh_next_meeting()
+
+    def _refresh_next_meeting(self) -> None:
+        self.next_meeting_label.setText(self.orchestrator.get_next_scheduled_summary())
+
+    def _apply_hotkeys(self) -> None:
+        if not self.orchestrator.settings.enable_global_hotkeys:
+            self.hotkey_manager.unregister_all()
+            return
+        self.hotkey_manager.register_all(
+            {
+                HOTKEY_TOGGLE_RECORD: self._hotkey_toggle_recording,
+                HOTKEY_BOOKMARK: self._on_quick_bookmark,
+                HOTKEY_TOGGLE_WINDOW: self._toggle_window_visibility,
+            }
+        )
+
+    def _hotkey_toggle_recording(self) -> None:
+        if self.orchestrator.state == RecorderState.RECORDING:
+            self.orchestrator.stop_current_recording(leave_meeting=False)
+        elif self.orchestrator.state == RecorderState.IDLE:
+            self.orchestrator.start_manual_recording_now()
+
+    def _toggle_window_visibility(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self._show_from_tray()
+
+    def _on_quick_bookmark(self) -> None:
+        entry = self.orchestrator.add_recording_bookmark()
+        if entry is None:
+            self.show_toast("当前未在录屏，无法添加重点书签", "warn")
+
+    def _on_add_bookmark_prompt(self) -> None:
+        note, ok = QInputDialog.getText(
+            self, "添加会议重点书签", "输入重点备注（留空自动编号）："
+        )
+        if not ok:
+            return
+        self.orchestrator.add_recording_bookmark(note)
+
+    def _on_bookmark_added(self, entry: dict) -> None:
+        ts = str(entry.get("ts", ""))
+        note = str(entry.get("note", ""))
+        self.show_toast(f"🔖 已记重点 [{ts}] {note}", "success")
+
+    def _toggle_floating_hud(self) -> None:
+        if self.floating_hud.isVisible():
+            self.floating_hud.hide()
+        else:
+            self.floating_hud.set_recording_active(self._is_recording)
+            self.floating_hud.show()
+            self.floating_hud.raise_()
+
+    def _on_audio_level(self, level: float) -> None:
+        self.wave_bar.set_level(level)
+        self.floating_hud.set_audio_level(level)
 
     def _on_accounts_updated(self) -> None:
         self._refresh_session_badge()
@@ -537,7 +665,14 @@ class MainWindow(QMainWindow):
             self.timer_label.setText("")
 
         self.stop_btn.setVisible(is_rec)
+        self.bookmark_btn.setVisible(is_rec)
         self.manual_rec_btn.setVisible(state_val == RecorderState.IDLE.value)
+        self.floating_hud.set_recording_active(is_rec)
+        if is_rec and self.orchestrator.settings.show_floating_hud:
+            self.floating_hud.show()
+            self.floating_hud.raise_()
+        elif not is_rec:
+            self.floating_hud.hide()
         self.setWindowIcon(build_app_icon(recording=is_rec, theme=self._theme))
         self.tray.set_recording_state(is_rec, message)
 
@@ -560,7 +695,13 @@ class MainWindow(QMainWindow):
         h, rem = divmod(elapsed_sec, 3600)
         m, s = divmod(rem, 60)
         self.timer_label.setText(f"REC {h:02d}:{m:02d}:{s:02d}")
+        self.floating_hud.update_tick(elapsed_sec, title)
         self.tray.set_recording_state(True, f"{title} ({h:02d}:{m:02d}:{s:02d})")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "toast"):
+            self.toast.reposition()
 
     def _show_from_tray(self) -> None:
         self.showNormal()
@@ -581,6 +722,8 @@ class MainWindow(QMainWindow):
             )
             return
         self.tray.hide()
+        self.floating_hud.close()
+        self.hotkey_manager.unregister_all()
         self.orchestrator.shutdown()
         event.accept()
 

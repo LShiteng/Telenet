@@ -1,9 +1,10 @@
-"""Tasks & one-click join page."""
+"""Tasks, smart invitation parser, and one-click join page."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QDateTime, Qt
+from PySide6.QtCore import QDateTime, Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDateTimeEdit,
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from src.core.orchestrator import RecordingOrchestrator
 from src.platforms import PLATFORM_LABELS
-from src.platforms.parser import parse_meeting_input
+from src.platforms.parser import ParsedMeeting, parse_meeting_input
 from src.storage.database import Account, Database, MeetingTask
 
 WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -40,12 +41,28 @@ STATUS_LABELS = {
 
 
 class CreateTaskDialog(QDialog):
-    def __init__(self, accounts: list[Account], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        accounts: list[Account],
+        parent: QWidget | None = None,
+        *,
+        task: MeetingTask | None = None,
+        prefill: ParsedMeeting | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("新建定时自动入会录屏任务")
-        self.setMinimumWidth(460)
+        self._editing_task = task
+        self.setWindowTitle("编辑定时自动入会任务" if task else "新建定时自动入会录屏任务")
+        self.setMinimumWidth(500)
 
         layout = QVBoxLayout(self)
+
+        paste_bar = QHBoxLayout()
+        paste_btn = QPushButton("📋 从剪贴板粘贴完整会议邀请自动填充")
+        paste_btn.clicked.connect(self._fill_from_clipboard)
+        paste_bar.addWidget(paste_btn)
+        paste_bar.addStretch()
+        layout.addLayout(paste_bar)
+
         form = QFormLayout()
 
         self.title_edit = QLineEdit()
@@ -65,7 +82,9 @@ class CreateTaskDialog(QDialog):
 
         self.pwd_edit = QLineEdit()
         self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.pwd_edit.setPlaceholderText("无密码可留空")
+        self.pwd_edit.setPlaceholderText(
+            "留空保持原密码不变" if task else "无密码可留空"
+        )
         form.addRow("入会密码：", self.pwd_edit)
 
         self.account_combo = QComboBox()
@@ -112,12 +131,76 @@ class CreateTaskDialog(QDialog):
 
         layout.addLayout(form)
 
+        if task is not None:
+            self._populate_from_task(task)
+        elif prefill is not None:
+            self._apply_parsed(prefill)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _populate_from_task(self, task: MeetingTask) -> None:
+        self.title_edit.setText(task.title)
+        p_idx = self.platform_combo.findData(task.platform)
+        if p_idx >= 0:
+            self.platform_combo.setCurrentIndex(p_idx)
+        self.code_edit.setText(task.meeting_url or task.meeting_code)
+        if task.account_id is not None:
+            a_idx = self.account_combo.findData(task.account_id)
+            if a_idx >= 0:
+                self.account_combo.setCurrentIndex(a_idx)
+        t_idx = self.trigger_combo.findData(task.trigger_type)
+        if t_idx >= 0:
+            self.trigger_combo.setCurrentIndex(t_idx)
+        self._on_trigger_changed()
+        if task.trigger_type == "weekly" and task.weekday is not None:
+            w_idx = self.weekday_combo.findData(task.weekday)
+            if w_idx >= 0:
+                self.weekday_combo.setCurrentIndex(w_idx)
+            if task.start_time:
+                dt = QDateTime.fromString(task.start_time, "HH:mm")
+                if dt.isValid():
+                    self.datetime_edit.setTime(dt.time())
+        elif task.start_time:
+            dt = QDateTime.fromString(task.start_time, "yyyy-MM-dd HH:mm:ss")
+            if dt.isValid():
+                self.datetime_edit.setDateTime(dt)
+        self.duration_spin.setValue(max(5, task.max_duration_minutes))
+        self.mute_cb.setChecked(task.mute_mic)
+        self.cam_cb.setChecked(task.disable_camera)
+        self.leave_cb.setChecked(task.auto_leave_on_end)
+
+    def _apply_parsed(self, parsed: ParsedMeeting) -> None:
+        p_idx = self.platform_combo.findData(parsed.platform)
+        if p_idx >= 0:
+            self.platform_combo.setCurrentIndex(p_idx)
+        self.code_edit.setText(parsed.meeting_code or parsed.meeting_url)
+        if parsed.title:
+            self.title_edit.setText(parsed.title)
+        if parsed.meeting_password:
+            self.pwd_edit.setText(parsed.meeting_password)
+        if parsed.start_time:
+            dt = QDateTime.fromString(parsed.start_time, "yyyy-MM-dd HH:mm:ss")
+            if dt.isValid():
+                self.datetime_edit.setDateTime(dt)
+        if parsed.duration_minutes > 0:
+            self.duration_spin.setValue(max(5, min(720, parsed.duration_minutes)))
+
+    def _fill_from_clipboard(self) -> None:
+        cb = QApplication.clipboard()
+        text = cb.text().strip() if cb is not None else ""
+        if not text:
+            QMessageBox.information(self, "剪贴板为空", "请先复制一段微信/飞书/邮件中的会议邀请信息。")
+            return
+        parsed = parse_meeting_input(text)
+        if not parsed.meeting_code and not parsed.meeting_url:
+            QMessageBox.warning(self, "未能识别", "剪贴板文本中未找到有效的会议号或会议链接。")
+            return
+        self._apply_parsed(parsed)
 
     def _on_trigger_changed(self) -> None:
         is_weekly = self.trigger_combo.currentData() == "weekly"
@@ -149,10 +232,13 @@ class CreateTaskDialog(QDialog):
             explicit_platform=str(self.platform_combo.currentData()),
             explicit_password=self.pwd_edit.text().strip(),
         )
+        pwd_val: str | None = parsed.meeting_password
+        if self._editing_task is not None and not self.pwd_edit.text().strip():
+            pwd_val = None
         return {
             "title": self.title_edit.text().strip(),
             "meeting_code": parsed.meeting_code,
-            "meeting_password": parsed.meeting_password,
+            "meeting_password": pwd_val,
             "platform": parsed.platform,
             "meeting_url": parsed.meeting_url,
             "account_id": self.account_combo.currentData(),
@@ -167,6 +253,8 @@ class CreateTaskDialog(QDialog):
 
 
 class TasksPage(QWidget):
+    toast_requested = Signal(str, str)
+
     def __init__(
         self, db: Database, orchestrator: RecordingOrchestrator, parent: QWidget | None = None
     ) -> None:
@@ -190,9 +278,16 @@ class TasksPage(QWidget):
         quick_layout = QVBoxLayout(quick_card)
         quick_layout.setContentsMargins(16, 14, 16, 14)
 
-        q_head = QLabel("立即入会并自动录屏（支持腾讯会议 / Zoom / Google Meet 链接自动识别）")
+        q_top = QHBoxLayout()
+        q_head = QLabel("立即入会并自动录屏（可直接整段粘贴微信/Zoom/Meet 会议邀请自动填表）")
         q_head.setObjectName("SectionTitle")
-        quick_layout.addWidget(q_head)
+        q_top.addWidget(q_head)
+        q_top.addStretch()
+
+        paste_quick_btn = QPushButton("📋 一键读取剪贴板识别")
+        paste_quick_btn.clicked.connect(self._on_paste_clipboard_to_quick)
+        q_top.addWidget(paste_quick_btn)
+        quick_layout.addLayout(q_top)
 
         row1 = QHBoxLayout()
         self.quick_platform = QComboBox()
@@ -203,14 +298,15 @@ class TasksPage(QWidget):
         self.quick_platform.setMinimumWidth(125)
 
         self.quick_code = QLineEdit()
-        self.quick_code.setPlaceholderText("粘贴会议号 / Zoom 链接 / meet.google.com/xxx-xxxx-xxx")
+        self.quick_code.setPlaceholderText("粘贴完整会议邀请 / 会议号 / Zoom 链接 / meet.google.com/...")
+        self.quick_code.textChanged.connect(self._on_quick_code_changed)
         self.quick_pwd = QLineEdit()
         self.quick_pwd.setEchoMode(QLineEdit.EchoMode.Password)
         self.quick_pwd.setPlaceholderText("密码（可选）")
         self.quick_title = QLineEdit()
         self.quick_title.setPlaceholderText("录屏文件名备注（可选）")
         self.quick_account = QComboBox()
-        self.quick_account.setMinimumWidth(150)
+        self.quick_account.setMinimumWidth(145)
 
         row1.addWidget(self.quick_platform)
         row1.addWidget(self.quick_code, 3)
@@ -218,6 +314,11 @@ class TasksPage(QWidget):
         row1.addWidget(self.quick_title, 2)
         row1.addWidget(self.quick_account, 1)
         quick_layout.addLayout(row1)
+
+        self.parse_hint_label = QLabel("")
+        self.parse_hint_label.setObjectName("MutedLabel")
+        self.parse_hint_label.setVisible(False)
+        quick_layout.addWidget(self.parse_hint_label)
 
         row2 = QHBoxLayout()
         self.quick_mute = QCheckBox("静音入会")
@@ -257,6 +358,10 @@ class TasksPage(QWidget):
         bar.addWidget(s_head)
         bar.addStretch()
 
+        clip_task_btn = QPushButton("📋 从剪贴板建定时任务")
+        clip_task_btn.clicked.connect(self._on_create_task_from_clipboard)
+        bar.addWidget(clip_task_btn)
+
         new_btn = QPushButton("+ 新建定时会议任务")
         new_btn.setObjectName("PrimaryButton")
         new_btn.clicked.connect(self._on_create_task)
@@ -275,10 +380,56 @@ class TasksPage(QWidget):
         for col in (1, 2, 3, 4, 5):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(6, 150)
+        self.table.setColumnWidth(6, 215)
 
         sched_layout.addWidget(self.table)
         root.addWidget(sched_card, 1)
+
+    def _apply_invite_text_to_quick(self, raw_text: str) -> bool:
+        parsed = parse_meeting_input(raw_text)
+        if not parsed.meeting_code and not parsed.meeting_url:
+            return False
+        self.quick_code.blockSignals(True)
+        self.quick_code.setText(parsed.meeting_code or parsed.meeting_url)
+        self.quick_code.blockSignals(False)
+
+        p_idx = self.quick_platform.findData(parsed.platform)
+        if p_idx >= 0:
+            self.quick_platform.setCurrentIndex(p_idx)
+        if parsed.meeting_password:
+            self.quick_pwd.setText(parsed.meeting_password)
+        if parsed.title:
+            self.quick_title.setText(parsed.title)
+        if parsed.duration_minutes > 0:
+            self.quick_duration.setValue(max(5, min(720, parsed.duration_minutes)))
+
+        plat_name = PLATFORM_LABELS.get(parsed.platform, parsed.platform)
+        parts = [f"平台: {plat_name}", f"会议号: {parsed.meeting_code or parsed.meeting_url}"]
+        if parsed.title:
+            parts.append(f"主题: {parsed.title}")
+        if parsed.meeting_password:
+            parts.append("含密码")
+        self.parse_hint_label.setText("✨ 已智能提取 — " + " · ".join(parts))
+        self.parse_hint_label.setVisible(True)
+        return True
+
+    def _on_quick_code_changed(self, text: str) -> None:
+        triggers = ("\n", "#腾讯会议", "会议主题", "Meeting ID", "Topic:", "Subject:")
+        if any(t in text for t in triggers):
+            self._apply_invite_text_to_quick(text)
+        elif not text.strip():
+            self.parse_hint_label.setVisible(False)
+
+    def _on_paste_clipboard_to_quick(self) -> None:
+        cb = QApplication.clipboard()
+        text = cb.text().strip() if cb is not None else ""
+        if not text:
+            self.toast_requested.emit("剪贴板为空，请先复制会议邀请内容", "warn")
+            return
+        if self._apply_invite_text_to_quick(text):
+            self.toast_requested.emit("已从剪贴板智能填充会议信息", "success")
+        else:
+            self.toast_requested.emit("未能从剪贴板识别到会议号或链接", "warn")
 
     def refresh(self) -> None:
         accounts = self.db.list_accounts()
@@ -316,13 +467,24 @@ class TasksPage(QWidget):
             ops = QWidget()
             ops_layout = QHBoxLayout(ops)
             ops_layout.setContentsMargins(4, 2, 4, 2)
-            ops_layout.setSpacing(6)
+            ops_layout.setSpacing(4)
 
-            run_btn = QPushButton("立即执行")
+            compact_css = "padding: 4px 8px; font-size: 12px;"
+            run_btn = QPushButton("执行")
+            run_btn.setStyleSheet(compact_css)
+            run_btn.setToolTip("立即执行此任务")
             run_btn.clicked.connect(lambda _=False, t=task: self._run_task_now(t))
+
+            edit_btn = QPushButton("编辑")
+            edit_btn.setStyleSheet(compact_css)
+            edit_btn.clicked.connect(lambda _=False, t=task: self._edit_task(t))
+
             del_btn = QPushButton("删除")
+            del_btn.setStyleSheet(compact_css)
             del_btn.clicked.connect(lambda _=False, tid=task.id: self._delete_task(tid))
+
             ops_layout.addWidget(run_btn)
+            ops_layout.addWidget(edit_btn)
             ops_layout.addWidget(del_btn)
             self.table.setCellWidget(row, 6, ops)
             self.table.setRowHeight(row, 44)
@@ -341,7 +503,7 @@ class TasksPage(QWidget):
             QMessageBox.warning(self, "会议信息无效", "未能解析出有效的会议号或会议链接。")
             return
         self.orchestrator.trigger_immediate_join(
-            title=self.quick_title.text().strip(),
+            title=self.quick_title.text().strip() or parsed.title,
             meeting_code=parsed.meeting_code,
             meeting_password=parsed.meeting_password,
             platform=parsed.platform,
@@ -355,13 +517,48 @@ class TasksPage(QWidget):
         self.quick_code.clear()
         self.quick_pwd.clear()
         self.quick_title.clear()
+        self.parse_hint_label.setVisible(False)
 
     def _on_create_task(self) -> None:
         dlg = CreateTaskDialog(self.db.list_accounts(), self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.db.create_task(**dlg.get_payload())  # type: ignore[arg-type]
+            payload = dlg.get_payload()
+            if payload.get("meeting_password") is None:
+                payload["meeting_password"] = ""
+            self.db.create_task(**payload)  # type: ignore[arg-type]
             self.orchestrator.reload_scheduler()
+            self.orchestrator.tasks_updated.emit()
             self.refresh()
+            self.toast_requested.emit("定时任务已创建并加入调度队列", "success")
+
+    def _on_create_task_from_clipboard(self) -> None:
+        cb = QApplication.clipboard()
+        text = cb.text().strip() if cb is not None else ""
+        prefill = parse_meeting_input(text) if text else None
+        if prefill is not None and not prefill.meeting_code and not prefill.meeting_url:
+            prefill = None
+        dlg = CreateTaskDialog(self.db.list_accounts(), self, prefill=prefill)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            payload = dlg.get_payload()
+            if payload.get("meeting_password") is None:
+                payload["meeting_password"] = ""
+            self.db.create_task(**payload)  # type: ignore[arg-type]
+            self.orchestrator.reload_scheduler()
+            self.orchestrator.tasks_updated.emit()
+            self.refresh()
+            self.toast_requested.emit("已从剪贴板创建定时任务", "success")
+
+    def _edit_task(self, task: MeetingTask) -> None:
+        if task.id is None:
+            return
+        dlg = CreateTaskDialog(self.db.list_accounts(), self, task=task)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            payload = dlg.get_payload()
+            self.db.update_task(task.id, **payload)  # type: ignore[arg-type]
+            self.orchestrator.reload_scheduler()
+            self.orchestrator.tasks_updated.emit()
+            self.refresh()
+            self.toast_requested.emit(f"任务「{payload['title'] or task.title}」已更新", "success")
 
     def _run_task_now(self, task: MeetingTask) -> None:
         import threading
@@ -377,4 +574,6 @@ class TasksPage(QWidget):
             return
         self.db.delete_task(task_id)
         self.orchestrator.reload_scheduler()
+        self.orchestrator.tasks_updated.emit()
         self.refresh()
+        self.toast_requested.emit("已删除任务", "info")

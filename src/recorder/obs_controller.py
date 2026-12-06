@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import base64
 import logging
+import math
 import socket
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import obsws_python as obs
+from obsws_python.subs import Subs
 
 from src.core.bootstrap import is_portable_obs_path
 from src.recorder.obs_provisioner import OBSProvisioner
@@ -35,8 +38,11 @@ class OBSController:
         self.settings = settings
         self.provisioner = provisioner or OBSProvisioner(obs_exe=settings.obs_exe)
         self._client: obs.ReqClient | None = None
+        self._event_client: obs.EventClient | None = None
         self._obs_proc: subprocess.Popen | None = None
         self._ws_lock = threading.RLock()
+        self._event_lock = threading.RLock()
+        self._last_meter_emit: float = 0.0
         self._active_scene_name: str = ""
         self._last_video_selector: str = ""
         self._last_video_kind: str = ""
@@ -71,6 +77,7 @@ class OBSController:
                 return False
 
     def disconnect(self) -> None:
+        self.stop_audio_meter()
         with self._ws_lock:
             if self._client is not None:
                 try:
@@ -477,6 +484,77 @@ class OBSController:
             if "," in data_uri:
                 data_uri = data_uri.split(",", 1)[1]
             return base64.b64decode(data_uri)
+
+    def start_audio_meter(self, on_level: Callable[[float], None]) -> bool:
+        """Subscribe asynchronously to OBS InputVolumeMeters to stream live audio levels."""
+        self.stop_audio_meter()
+        host = self.settings.obs_ws_host
+        port = int(self.settings.obs_ws_port)
+        password = self.settings.ensure_obs_password()
+
+        def _connect_worker() -> None:
+            try:
+                ev = obs.EventClient(
+                    host=host,
+                    port=port,
+                    password=password,
+                    subs=Subs.INPUTVOLUMEMETERS,
+                    timeout=3.0,
+                )
+
+                def on_input_volume_meters(data) -> None:
+                    now = time.monotonic()
+                    if (now - self._last_meter_emit) < 0.08:
+                        return
+                    self._last_meter_emit = now
+                    inputs = getattr(data, "inputs", None) or []
+                    peak = 0.0
+                    for item in inputs:
+                        if isinstance(item, dict):
+                            name = str(item.get("inputName", "") or item.get("input_name", ""))
+                            levels = item.get("inputLevelsMul") or item.get("input_levels_mul") or []
+                        else:
+                            name = str(getattr(item, "input_name", "") or getattr(item, "inputName", ""))
+                            levels = getattr(item, "input_levels_mul", None) or getattr(item, "inputLevelsMul", None) or []
+                        if name not in (APP_AUDIO_INPUT_NAME, MIC_INPUT_NAME):
+                            continue
+                        for ch in levels:
+                            if isinstance(ch, (list, tuple)) and len(ch) >= 2:
+                                try:
+                                    peak = max(peak, float(ch[1]))
+                                except (TypeError, ValueError):
+                                    pass
+                    db = 20.0 * math.log10(max(peak, 1e-4))
+                    norm = max(0.0, min(1.0, (db + 60.0) / 60.0))
+                    try:
+                        on_level(norm)
+                    except Exception:
+                        pass
+
+                ev.callback.register(on_input_volume_meters)
+                with self._event_lock:
+                    if self._event_client is not None:
+                        try:
+                            self._event_client.disconnect()
+                        except Exception:
+                            pass
+                    self._event_client = ev
+            except Exception as exc:
+                logger.debug("OBS audio meter subscription skipped: %s", exc)
+
+        threading.Thread(
+            target=_connect_worker, name="OBSAudioMeterWorker", daemon=True
+        ).start()
+        return True
+
+    def stop_audio_meter(self) -> None:
+        with self._event_lock:
+            if self._event_client is not None:
+                try:
+                    self._event_client.disconnect()
+                except Exception:
+                    pass
+                self._event_client = None
 
     def run_diagnostics(self) -> dict[str, tuple[bool, str]]:
         """Run non-destructive environment diagnostics."""

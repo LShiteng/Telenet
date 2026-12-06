@@ -176,6 +176,9 @@ class AppSettings:
     prevent_sleep_while_recording: bool = True
     auto_dismiss_recording_popup: bool = True
     non_intrusive_mode: str = "send_to_back"  # "none" | "send_to_back" | "secondary_monitor"
+    show_floating_hud: bool = True
+    enable_global_hotkeys: bool = True
+    autostart_enabled: bool = False
     # Persistent login state cache (avoids redundant QR popups once client session is logged in)
     session_persisted: bool = False
     last_login_verified_at: str = ""

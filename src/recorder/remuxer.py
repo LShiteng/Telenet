@@ -140,3 +140,78 @@ def remux_mkv_to_mp4(
         duration_seconds=duration,
         file_size_bytes=size_bytes,
     )
+
+
+def extract_audio_to_mp3(
+    *,
+    ffmpeg_exe: str,
+    source_mp4_path: Path,
+    target_mp3_path: Path | None = None,
+) -> Path:
+    """Extract lightweight MP3 audio track from an MP4 recording for AI summary tools."""
+    if not source_mp4_path.is_file():
+        raise FileNotFoundError(f"未找到视频文件: {source_mp4_path}")
+    if not ffmpeg_exe or not Path(ffmpeg_exe).is_file():
+        raise FileNotFoundError(f"未找到 FFmpeg: {ffmpeg_exe}")
+
+    out_mp3 = target_mp3_path or source_mp4_path.with_suffix(".mp3")
+    out_mp3.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i",
+        str(source_mp4_path),
+        "-vn",
+        "-acodec",
+        "libmp3lame",
+        "-ab",
+        "128k",
+        "-ar",
+        "44100",
+        str(out_mp3),
+    ]
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    logger.info("Extracting MP3 %s -> %s", source_mp4_path, out_mp3)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        creationflags=creationflags,
+        check=False,
+    )
+    if proc.returncode != 0 or not out_mp3.is_file() or out_mp3.stat().st_size <= 0:
+        raise RuntimeError(f"提取 MP3 失败 (code={proc.returncode}): {proc.stderr[-500:]}")
+    return out_mp3
+
+
+def export_bookmarks_markdown(
+    mp4_path: Path,
+    title: str,
+    bookmarks: list[dict[str, object]],
+) -> Path:
+    """Export meeting bookmarks as a structured Markdown notes file next to the MP4."""
+    note_path = mp4_path.with_name(f"{mp4_path.stem}_重点笔记.md")
+    lines = [
+        f"# 会议重点笔记：{title or mp4_path.stem}",
+        "",
+        f"- 关联录屏文件：`{mp4_path.name}`",
+        f"- 导出时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"- 重点总数：{len(bookmarks)} 条",
+        "",
+        "## 时间轴重点摘要",
+        "",
+    ]
+    if not bookmarks:
+        lines.append("> 本次会议暂无重点书签标记。")
+    else:
+        lines.append("| 时间戳 | 秒数 | 重点备注 |")
+        lines.append("| :--- | ---: | :--- |")
+        for bm in bookmarks:
+            ts = str(bm.get("ts", "00:00:00"))
+            sec = int(bm.get("sec", 0) or 0)
+            note = str(bm.get("note", "")).replace("|", "\\|")
+            lines.append(f"| `{ts}` | {sec}s | {note} |")
+    lines.append("")
+    note_path.write_text("\n".join(lines), encoding="utf-8")
+    return note_path

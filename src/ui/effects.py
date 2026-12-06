@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -25,7 +26,10 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QFrame,
     QGraphicsOpacityEffect,
+    QHBoxLayout,
+    QLabel,
     QStackedWidget,
     QWidget,
 )
@@ -151,25 +155,43 @@ class PulsingDot(QWidget):
 
 
 class LiveWaveBar(QWidget):
-    """Animated neon equalizer bars shown while recording is active."""
+    """Real-time audio level equalizer bars (driven by OBS peak meters with fallback pulse)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(36, 20)
+        self.setFixedSize(42, 20)
         self._phase = 0.0
+        self._real_level: float | None = None
+        self._smoothed: float = 0.0
+        self._last_level_ts: float = 0.0
         self._timer = QTimer(self)
         self._timer.setInterval(60)
         self._timer.timeout.connect(self._tick)
 
+    def set_level(self, level: float) -> None:
+        self._real_level = max(0.0, min(1.0, float(level)))
+        self._last_level_ts = time.monotonic()
+
     def set_active(self, active: bool) -> None:
         self.setVisible(active)
         if active:
+            self._real_level = None
+            self._smoothed = 0.15
             self._timer.start()
         else:
             self._timer.stop()
+            self._real_level = None
+            self._smoothed = 0.0
 
     def _tick(self) -> None:
         self._phase += 0.35
+        if self._real_level is not None and (time.monotonic() - self._last_level_ts) <= 1.5:
+            target = self._real_level
+            # Fast attack, smooth decay
+            alpha = 0.55 if target > self._smoothed else 0.25
+            self._smoothed = self._smoothed * (1.0 - alpha) + target * alpha
+        else:
+            self._smoothed = 0.35 + 0.25 * abs(math.sin(self._phase * 0.6))
         self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -178,20 +200,109 @@ class LiveWaveBar(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
 
         bar_count = 5
-        bar_w = 4.0
-        gap = 3.0
+        bar_w = 4.5
+        gap = 3.2
         h = float(self.height())
+        using_real = self._real_level is not None and (time.monotonic() - self._last_level_ts) <= 1.5
+        env_factors = (0.65, 0.9, 1.0, 0.85, 0.6)
+
         for i in range(bar_count):
-            val = 0.3 + 0.7 * abs(math.sin(self._phase + i * 0.9))
-            bh = max(4.0, h * val)
+            if using_real:
+                ripple = 0.85 + 0.15 * abs(math.sin(self._phase + i * 0.8))
+                val = self._smoothed * env_factors[i] * ripple
+                bh = max(3.0, h * min(1.0, val))
+                if self._smoothed < 0.04:
+                    c1, c2 = QColor("#64748b"), QColor("#475569")
+                elif self._smoothed < 0.72:
+                    c1, c2 = QColor("#34d399"), QColor("#06b6d4")
+                else:
+                    c1, c2 = QColor("#fb7185"), QColor("#f59e0b")
+            else:
+                val = 0.3 + 0.7 * abs(math.sin(self._phase + i * 0.9))
+                bh = max(4.0, h * val)
+                c1, c2 = QColor("#fb7185"), QColor("#f43f5e")
+
             x = 2.0 + i * (bar_w + gap)
             y = (h - bh) / 2.0
             grad = QLinearGradient(x, y, x, y + bh)
-            grad.setColorAt(0.0, QColor("#fb7185"))
-            grad.setColorAt(1.0, QColor("#f43f5e"))
+            grad.setColorAt(0.0, c1)
+            grad.setColorAt(1.0, c2)
             painter.setBrush(QBrush(grad))
             painter.drawRoundedRect(QRectF(x, y, bar_w, bh), 2.0, 2.0)
         painter.end()
+
+
+class ToastOverlay(QFrame):
+    """Non-blocking bottom-right toast banner with smooth opacity fade-out."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setVisible(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._theme: ThemeSpec = THEMES[DEFAULT_THEME_ID]
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 9, 16, 9)
+        layout.setSpacing(8)
+        self.icon_label = QLabel("✦")
+        self.text_label = QLabel("")
+        self.text_label.setWordWrap(False)
+        layout.addWidget(self.icon_label)
+        layout.addWidget(self.text_label)
+
+        self._effect = QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(self._effect)
+        self._anim = QPropertyAnimation(self._effect, b"opacity", self)
+        self._anim.finished.connect(self._on_fade_finished)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._start_fade_out)
+
+    def set_theme(self, theme: ThemeSpec) -> None:
+        self._theme = theme
+
+    def show_message(self, text: str, kind: str = "info", duration_ms: int = 2600) -> None:
+        color_map = {
+            "success": ("✓", "#34d399"),
+            "warn": ("!", "#fbbf24"),
+            "info": ("✦", self._theme.accent),
+        }
+        icon, accent = color_map.get(kind, ("✦", self._theme.accent))
+        self.icon_label.setText(icon)
+        self.icon_label.setStyleSheet(f"color: {accent}; font-weight: 800; font-size: 13px;")
+        self.text_label.setText(text)
+        self.text_label.setStyleSheet(f"color: {self._theme.text}; font-size: 13px; font-weight: 600;")
+        self.setStyleSheet(
+            f"background-color: {self._theme.menu_bg}; border: 1px solid {accent}; "
+            "border-radius: 12px;"
+        )
+        self.adjustSize()
+        self.reposition()
+        self._anim.stop()
+        self._effect.setOpacity(1.0)
+        self.setVisible(True)
+        self.raise_()
+        self._hide_timer.start(max(800, duration_ms))
+
+    def reposition(self) -> None:
+        p = self.parentWidget()
+        if p is not None and self.isVisible():
+            x = max(12, p.width() - self.width() - 22)
+            y = max(12, p.height() - self.height() - 22)
+            self.move(x, y)
+
+    def _start_fade_out(self) -> None:
+        self._anim.stop()
+        self._anim.setDuration(260)
+        self._anim.setStartValue(1.0)
+        self._anim.setEndValue(0.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.start()
+
+    def _on_fade_finished(self) -> None:
+        if self._effect.opacity() <= 0.05:
+            self.setVisible(False)
 
 
 class AnimatedSwitch(QAbstractButton):

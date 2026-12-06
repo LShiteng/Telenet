@@ -1,4 +1,4 @@
-"""Desktop application entry point with single-instance guard and rotating logs."""
+"""Desktop application entry point with single-instance wakeup, --minimized & rotating logs."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import winerror
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.core.orchestrator import RecordingOrchestrator
+from src.core.sys_integration import SingleInstanceServer, signal_existing_instance
 from src.storage.config import LOGS_DIR, SettingsManager
 from src.storage.database import Database
 from src.ui.main_window import MainWindow
@@ -39,14 +40,17 @@ def setup_logging() -> None:
 
 def main() -> int:
     setup_logging()
+    start_minimized = "--minimized" in sys.argv
 
     mutex = win32event.CreateMutex(None, False, MUTEX_NAME)
     if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
         app = QApplication(sys.argv)
+        if signal_existing_instance():
+            return 0
         QMessageBox.information(
             None,
             "程序已在运行",
-            "腾讯会议自动录屏助手已在后台运行，请检查右下角系统托盘图标。",
+            "多平台会议自动录屏助手已在后台运行，请检查右下角系统托盘图标。",
         )
         return 0
 
@@ -63,12 +67,19 @@ def main() -> int:
         db=db,
     )
     window = MainWindow(db, orchestrator)
-    window.show()
+
+    ipc_server = SingleInstanceServer()
+    ipc_server.wake_requested.connect(window._show_from_tray)
+    ipc_server.start()
+
+    if not start_minimized:
+        window.show()
     orchestrator.start()
 
     try:
         return app.exec()
     finally:
+        ipc_server.stop()
         orchestrator.shutdown()
         win32api.CloseHandle(mutex)
 

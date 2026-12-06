@@ -33,6 +33,7 @@ from src.core.bootstrap import (
     install_portable_obs,
 )
 from src.core.orchestrator import RecordingOrchestrator
+from src.core.sys_integration import is_autostart_enabled, set_autostart_enabled
 from src.recorder.obs_provisioner import OBSProvisioner
 from src.ui.theme import THEMES
 
@@ -55,6 +56,7 @@ class _AudioProbeBridge(QObject):
 class SettingsPage(QWidget):
     theme_changed = Signal(str)
     silent_mode_changed = Signal(bool)
+    settings_saved = Signal()
 
     def __init__(
         self, orchestrator: RecordingOrchestrator, parent: QWidget | None = None
@@ -214,6 +216,17 @@ class SettingsPage(QWidget):
         self.tray_close_cb = QCheckBox("点击窗口关闭按钮时最小化到系统托盘后台运行")
         form.addRow("托盘行为：", self.tray_close_cb)
 
+        self.autostart_cb = QCheckBox("开机自动启动并静默最小化到系统托盘")
+        form.addRow("开机自启：", self.autostart_cb)
+
+        self.hud_cb = QCheckBox("录屏时自动显示置顶迷你悬浮胶囊（实时音频电平 + 一键标重点）")
+        form.addRow("桌面悬浮窗：", self.hud_cb)
+
+        self.hotkey_cb = QCheckBox(
+            "启用全局快捷键（Ctrl+Alt+R 录/停 · Ctrl+Alt+M 标重点 · Ctrl+Alt+H 显隐窗口）"
+        )
+        form.addRow("全局热键：", self.hotkey_cb)
+
         self.wemeet_exe_edit = QLineEdit()
         form.addRow("腾讯会议路径：", self.wemeet_exe_edit)
 
@@ -354,6 +367,9 @@ class SettingsPage(QWidget):
         self.prevent_sleep_cb.setChecked(s.prevent_sleep_while_recording)
         self.dismiss_popup_cb.setChecked(s.auto_dismiss_recording_popup)
         self.tray_close_cb.setChecked(s.minimize_to_tray_on_close)
+        self.autostart_cb.setChecked(is_autostart_enabled() or s.autostart_enabled)
+        self.hud_cb.setChecked(s.show_floating_hud)
+        self.hotkey_cb.setChecked(s.enable_global_hotkeys)
         self.wemeet_exe_edit.setText(s.wemeet_exe)
         self.zoom_exe_edit.setText(s.zoom_exe)
         gm_idx = self.meet_mode_combo.findData(s.meet_browser_mode)
@@ -448,6 +464,9 @@ class SettingsPage(QWidget):
             prevent_sleep_while_recording=self.prevent_sleep_cb.isChecked(),
             auto_dismiss_recording_popup=self.dismiss_popup_cb.isChecked(),
             minimize_to_tray_on_close=self.tray_close_cb.isChecked(),
+            autostart_enabled=self.autostart_cb.isChecked(),
+            show_floating_hud=self.hud_cb.isChecked(),
+            enable_global_hotkeys=self.hotkey_cb.isChecked(),
             wemeet_exe=self.wemeet_exe_edit.text().strip(),
             zoom_exe=self.zoom_exe_edit.text().strip(),
             meet_browser_mode=str(self.meet_mode_combo.currentData()),
@@ -456,10 +475,14 @@ class SettingsPage(QWidget):
             obs_ws_port=self.obs_port_spin.value(),
             ffmpeg_exe=self.ffmpeg_exe_edit.text().strip(),
         )
+        try:
+            set_autostart_enabled(self.autostart_cb.isChecked(), minimized=True)
+        except Exception:
+            pass
         self.orchestrator.apply_settings(updated)
         self.sync_audio_mode_ui()
         self.refresh_diagnostics()
-        QMessageBox.information(self, "已保存", "设置已保存。如修改了编码/画质，建议重新点击“一键初始化 OBS 隔离环境”。")
+        self.settings_saved.emit()
 
     def _refresh_audio_devices(self) -> None:
         self.refresh_audio_btn.setEnabled(False)

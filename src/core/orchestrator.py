@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -21,7 +22,11 @@ from src.platforms.google_meet import GoogleMeetController, GoogleMeetDetector
 from src.platforms.parser import parse_meeting_input
 from src.platforms.zoom import ZoomController, ZoomDetector
 from src.recorder.obs_controller import OBSController
-from src.recorder.remuxer import build_output_mp4_path, remux_mkv_to_mp4
+from src.recorder.remuxer import (
+    build_output_mp4_path,
+    export_bookmarks_markdown,
+    remux_mkv_to_mp4,
+)
 from src.storage.config import AppSettings, SettingsManager
 from src.storage.database import Account, Database, MeetingTask, RecordingRecord
 from src.wemeet.controller import WeMeetController
@@ -62,6 +67,7 @@ class ActiveSession:
     last_bound_area: int = 0
     started_in_meeting: bool = True
     not_in_meeting_since: float | None = None
+    bookmarks: list[dict[str, object]] = field(default_factory=list)
 
 
 class RecordingOrchestrator(QObject):
@@ -70,6 +76,8 @@ class RecordingOrchestrator(QObject):
     state_changed = Signal(str, str)  # (state_value, human_message)
     wemeet_status_updated = Signal(object)  # WeMeetSnapshot
     recording_tick = Signal(int, str, str)  # (elapsed_seconds, title, trigger_source)
+    audio_level_updated = Signal(float)  # normalized 0.0..1.0 real-time OBS audio peak
+    bookmark_added = Signal(dict)  # {"sec": int, "ts": str, "note": str}
     tasks_updated = Signal()
     recordings_updated = Signal()
     accounts_updated = Signal()
@@ -660,8 +668,80 @@ class RecordingOrchestrator(QObject):
             )
 
         plat_label = PLATFORM_LABELS.get(platform, platform)
+        if hasattr(self.obs, "start_audio_meter"):
+            try:
+                self.obs.start_audio_meter(lambda lvl: self.audio_level_updated.emit(lvl))
+            except Exception:
+                pass
         self._set_state(RecorderState.RECORDING, f"正在录制 [{plat_label}]：{title}")
         self.notification.emit("已自动开始录屏", f"[{plat_label}] 「{title}」正在录制至本地。")
+
+    def add_recording_bookmark(self, note: str = "") -> dict[str, object] | None:
+        """Drop a timestamped highlight bookmark into the active recording session."""
+        with self._lock:
+            session = self._session
+            if session is None or self._state != RecorderState.RECORDING:
+                return None
+            sec = int(max(0.0, time.monotonic() - session.started_monotonic))
+            h, rem = divmod(sec, 3600)
+            m, s = divmod(rem, 60)
+            ts = f"{h:02d}:{m:02d}:{s:02d}"
+            entry: dict[str, object] = {
+                "sec": sec,
+                "ts": ts,
+                "note": note.strip() or f"重点标记 #{len(session.bookmarks) + 1}",
+            }
+            session.bookmarks.append(entry)
+            bookmarks_copy = list(session.bookmarks)
+            rec_id = session.recording.id
+
+        if rec_id is not None:
+            self.db.update_recording_bookmarks(rec_id, bookmarks_copy)
+        self._log(f"[重点标记] {ts} - {entry['note']}")
+        self.bookmark_added.emit(entry)
+        return entry
+
+    def get_next_scheduled_summary(self) -> str:
+        """Return human-readable summary & countdown for the next pending scheduled meeting."""
+        now = datetime.now()
+        upcoming: list[tuple[datetime, MeetingTask]] = []
+        for task in self.db.list_tasks(include_finished=False):
+            if task.status != "pending":
+                continue
+            dt: datetime | None = None
+            if task.trigger_type == "once" and task.start_time:
+                try:
+                    dt = datetime.strptime(task.start_time, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    dt = None
+            elif task.trigger_type == "weekly" and task.start_time and task.weekday is not None:
+                try:
+                    t = datetime.strptime(task.start_time, "%H:%M")
+                    days_ahead = (int(task.weekday) - now.weekday()) % 7
+                    candidate = now.replace(
+                        hour=t.hour, minute=t.minute, second=0, microsecond=0
+                    ) + timedelta(days=days_ahead)
+                    if candidate < now:
+                        candidate += timedelta(days=7)
+                    dt = candidate
+                except ValueError:
+                    dt = None
+            if dt is not None and dt >= now - timedelta(minutes=2):
+                upcoming.append((dt, task))
+
+        if not upcoming:
+            return "暂无待执行定时会议"
+        upcoming.sort(key=lambda x: x[0])
+        next_dt, next_task = upcoming[0]
+        diff_min = max(0, int((next_dt - now).total_seconds() // 60))
+        if diff_min >= 60:
+            hrs, mins = divmod(diff_min, 60)
+            eta = f"{hrs}小时{mins}分后"
+        elif diff_min > 0:
+            eta = f"{diff_min}分钟后"
+        else:
+            eta = "即将开始"
+        return f"下场：{next_dt.strftime('%m-%d %H:%M')} · {next_task.title[:10]}（{eta}）"
 
     def stop_current_recording(self, leave_meeting: bool = False) -> None:
         with self._lock:
@@ -679,6 +759,13 @@ class RecordingOrchestrator(QObject):
             self._session = None
             self._stop_recording_requested = False
             self._leave_on_manual_stop = False
+
+        if hasattr(self.obs, "stop_audio_meter"):
+            try:
+                self.obs.stop_audio_meter()
+            except Exception:
+                pass
+        self.audio_level_updated.emit(0.0)
 
         self._set_state(RecorderState.FINALIZING, f"正在保存并转封装录屏（{reason}）...")
 
@@ -728,6 +815,15 @@ class RecordingOrchestrator(QObject):
             err_msg = str(exc)
             self._log(f"录屏保存/转封装异常: {err_msg}")
         finally:
+            bookmarks_payload = json.dumps(session.bookmarks, ensure_ascii=False)
+            if final_status == "completed" and mp4_path_str and session.bookmarks:
+                try:
+                    export_bookmarks_markdown(
+                        Path(mp4_path_str), session.recording.title, session.bookmarks
+                    )
+                except Exception as exc:
+                    logger.debug("Failed exporting bookmarks markdown: %s", exc)
+
             if session.recording.id is not None:
                 self.db.finish_recording(
                     session.recording.id,
@@ -737,6 +833,7 @@ class RecordingOrchestrator(QObject):
                     duration_seconds=duration_sec,
                     file_size_bytes=file_size,
                     error_message=err_msg,
+                    bookmarks_json=bookmarks_payload,
                 )
                 self.recordings_updated.emit()
 
